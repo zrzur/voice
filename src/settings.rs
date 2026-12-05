@@ -46,7 +46,13 @@ pub struct Settings {
     pub overlay_size: u8,
     /// 0.3..=1.0
     pub overlay_opacity: f32,
+    /// Which sound defaults this file has seen (0: from before 0.1.2)
+    #[serde(default)]
+    pub sound_defaults: u8,
 }
+
+/// 1: noise isolation starts at Standard, like the Zrzur app (it was Strong)
+const SOUND_DEFAULTS: u8 = 1;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -54,7 +60,8 @@ impl Default for Settings {
             input: String::new(),
             output: String::new(),
             echo_cancellation: true,
-            isolation: 2,
+            // Standard: the same processing as the Zrzur app
+            isolation: 1,
             auto_gain: true,
             high_quality: false,
             push_to_talk: false,
@@ -72,6 +79,7 @@ impl Default for Settings {
             overlay_corner: 0,
             overlay_size: 1,
             overlay_opacity: 0.85,
+            sound_defaults: SOUND_DEFAULTS,
         }
     }
 }
@@ -82,10 +90,21 @@ fn path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        path()
+        let mut s: Self = path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        s.upgrade();
+        s
+    }
+
+    /// Once: whoever still has the old default (Strong) gets Standard, the
+    /// Zrzur app's sound. Strong's gate cut the start of words before 0.1.2.
+    fn upgrade(&mut self) {
+        if self.sound_defaults < 1 && self.isolation == 2 {
+            self.isolation = 1;
+        }
+        self.sound_defaults = SOUND_DEFAULTS;
     }
 
     pub fn save(&self) {
@@ -117,5 +136,28 @@ impl Settings {
             all.insert(id.clone(), 0.0);
         }
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_default_strong_becomes_standard_once() {
+        // a file from before: no sound_defaults, isolation at the old default
+        let mut old: Settings = serde_json::from_str(r#"{"isolation": 2}"#).unwrap();
+        assert_eq!(old.sound_defaults, 0);
+        old.upgrade();
+        assert_eq!(old.isolation, 1);
+        // chosen again afterwards: kept
+        old.isolation = 2;
+        old.upgrade();
+        assert_eq!(old.isolation, 2);
+        // other choices are never touched
+        let mut ai: Settings = serde_json::from_str(r#"{"isolation": 3}"#).unwrap();
+        ai.upgrade();
+        assert_eq!(ai.isolation, 3);
+        assert_eq!(Settings::default().isolation, 1);
     }
 }

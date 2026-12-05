@@ -1028,7 +1028,7 @@ export component AppWindow inherits Window {
     in-out property <int> input-index;
     in-out property <int> output-index;
     in-out property <bool> echo;
-    in property <int> isolation: 2;
+    in property <int> isolation: 1;
     // voice test in settings
     in property <bool> hearing-myself;
     in property <bool> voice-passing;
@@ -1669,9 +1669,9 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             text: high-quality ? "Off while music quality is on."
-                                : isolation == 3 ? "The strongest: an AI model (DeepFilterNet 3) keeps only your voice, even while you type or the game is loud. Uses about 50 MB more memory in calls and adds 30 ms."
-                                : isolation == 2 ? "Only your voice gets through. Keys, mouse clicks, fans, the game and people around you are cut out between words."
-                                : isolation == 1 ? "Takes out steady noise: fans, hum and air."
+                                : isolation == 3 ? "The strongest: an AI model (DeepFilterNet 3) keeps only your voice, even while you type or the game is loud. Uses about 50 MB more memory in calls and adds 60 ms."
+                                : isolation == 2 ? "Only your voice gets through. Keys, mouse clicks, fans, the game and people around you are cut out between words. Adds 30 ms."
+                                : isolation == 1 ? "Takes out steady noise: fans, hum and air. The same sound as the Zrzur app."
                                 : "Your microphone as it is.";
                             color: isolation >= 2 && !high-quality ? Theme.live : Theme.muted;
                             font-size: 11px;
