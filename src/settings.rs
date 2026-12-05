@@ -1,0 +1,103 @@
+//! Settings kept on this computer (never the session token: that lives in
+//! its own place, see `session.rs`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Microphone and speakers by name; empty = system default
+    pub input: String,
+    pub output: String,
+    pub echo_cancellation: bool,
+    /// Noise isolation: 0 off, 1 standard (WebRTC noise suppression),
+    /// 2 strong (that, plus the RNNoise network and a voice gate that keeps
+    /// the microphone silent between words: keys, mouse, fans, the game)
+    pub isolation: u8,
+    pub auto_gain: bool,
+    /// Music mode: 128 kbps, no voice processing, no DTX
+    pub high_quality: bool,
+    pub push_to_talk: bool,
+    /// `key:49` or `mouse:3`
+    pub ptt_key: String,
+    pub start_minimised: bool,
+    /// Open with the computer (a login item)
+    pub open_at_login: bool,
+    /// Your microphone's loudness and everyone's, 0.0..=2.0 (1.0 = as is)
+    pub mic_volume: f32,
+    pub speaker_volume: f32,
+    /// Volume per person, 0.0..=2.0 (1.0 = normal)
+    pub volumes: HashMap<String, f32>,
+    /// People you muted for yourself: you don't hear them, they don't know
+    pub silenced: HashSet<String>,
+    /// Servers folded in the list
+    pub collapsed: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            output: String::new(),
+            echo_cancellation: true,
+            isolation: 2,
+            auto_gain: true,
+            high_quality: false,
+            push_to_talk: false,
+            ptt_key: String::new(),
+            start_minimised: false,
+            open_at_login: false,
+            mic_volume: 1.0,
+            speaker_volume: 1.0,
+            volumes: HashMap::new(),
+            silenced: HashSet::new(),
+            collapsed: Vec::new(),
+        }
+    }
+}
+
+fn path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("Zrzur Voice").join("settings.json"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(p) = path() else { return };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = p.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+
+    pub fn volume(&self, user: &str) -> f32 {
+        self.volumes.get(user).copied().unwrap_or(1.0)
+    }
+
+    /// How loud a person plays: nothing while you muted them for yourself
+    pub fn gain(&self, user: &str) -> f32 {
+        if self.silenced.contains(user) { 0.0 } else { self.volume(user) }
+    }
+
+    /// Everyone whose loudness isn't the normal one, for a new call
+    pub fn gains(&self) -> HashMap<String, f32> {
+        let mut all = self.volumes.clone();
+        for id in &self.silenced {
+            all.insert(id.clone(), 0.0);
+        }
+        all
+    }
+}

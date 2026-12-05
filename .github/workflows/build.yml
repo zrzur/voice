@@ -1,0 +1,122 @@
+name: Build
+
+# Every push and pull request: tests and installers for each system.
+# A tag v1.2.3: the same installers, attached to a GitHub release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # the repository's .cargo/config.toml keeps local builds to 2 jobs (a small
+  # Mac); the runners can do more
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple silicon)
+            os: macos-14
+            target: aarch64-apple-darwin
+            formats: app,dmg
+            test: true
+          - name: macOS (Intel)
+            os: macos-14
+            target: x86_64-apple-darwin
+            formats: app,dmg
+            test: false
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            formats: nsis
+            test: true
+          - name: Linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            formats: deb,appimage
+            test: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang pkg-config libasound2-dev libpulse-dev \
+            libx11-dev libxext-dev libxi-dev libxtst-dev libxrandr-dev libxfixes-dev \
+            libxdamage-dev libxcomposite-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig1-dev libfreetype6-dev libglib2.0-dev \
+            libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
+            libva-dev libdrm-dev libgbm-dev libdbus-1-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --workspace --release --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+
+      - name: Package
+        run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+
+      - name: Name the installers
+        shell: bash
+        run: |
+          mkdir -p out
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) cp target/installers/*.dmg "out/Zrzur-Voice-$version-mac-apple-silicon.dmg" ;;
+            x86_64-apple-darwin) cp target/installers/*.dmg "out/Zrzur-Voice-$version-mac-intel.dmg" ;;
+            x86_64-pc-windows-msvc) cp target/installers/*-setup.exe "out/Zrzur-Voice-$version-windows-setup.exe" ;;
+            x86_64-unknown-linux-gnu)
+              cp target/installers/*.deb "out/Zrzur-Voice-$version-linux-amd64.deb"
+              cp target/installers/*.AppImage "out/Zrzur-Voice-$version-linux-x86_64.AppImage" ;;
+          esac
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zrzur-voice-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Checksums
+        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          draft: true
+          generate_release_notes: true

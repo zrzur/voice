@@ -1,0 +1,1819 @@
+// Zrzur Voice window. Colours: Zrzur "Midnight Pulse" (zrzurTheme.ts).
+import { ScrollView } from "std-widgets.slint";
+
+// The phone app's dark palette (apps/mobile/src/theme/palette.ts, DARK)
+export global Theme {
+    out property <color> app: #0D0E16;          // frame
+    out property <color> bg: #0D0E16;           // frame: the whole window
+    out property <color> card: #12131B;         // floating
+    out property <color> card-border: #2E3145;  // popoverBorder
+    out property <color> raised: #12131B;
+    out property <color> input: #181921;        // field
+    out property <color> field-border: #F0F1F817;
+    out property <color> line: #303348;         // borderSoft
+    out property <color> subtle: #FFFFFF0F;     // borderSubtle, navHover
+    out property <color> hover: #FFFFFF0F;
+    out property <color> selected: #26272F;     // navSelected
+    out property <color> tonal: #303348;
+    out property <color> tonal-hover: #3B3F58;
+    out property <color> ink: #F0F1F8;
+    out property <color> sec: #B5B6BD;          // fg2
+    out property <color> muted: #979BB1;
+    out property <color> icon: #B3B4BC;         // iconNeutral
+    out property <color> accent: #E0195F;
+    out property <color> accent-hover: #C8155A;
+    out property <color> accent-text: #FF7AA8;
+    out property <color> live: #55DCC8;
+    out property <color> warning: #F3B96B;
+    out property <color> error: #F27488;        // danger
+    out property <color> error-bg: #F2748829;   // danger at 16 %
+    out property <color> danger-fill: #B85867;
+    out property <color> danger-fill-pressed: #A04D5A;
+}
+
+export struct Person {
+    id: string,
+    name: string,
+    initial: string,
+    color: color,
+    pic: int,
+    speaking: bool,
+    muted: bool,
+    deafened: bool,
+    me: bool,
+    volume: float,
+    // muted by you, for you only
+    silenced: bool,
+}
+
+// kind: 0 server, 1 voice channel, 2 person in a channel, 3 section title,
+// 4 a call in a DM or group
+export struct Row {
+    kind: int,
+    id: string,
+    name: string,
+    initial: string,
+    color: color,
+    pic: int,
+    count: int,
+    active: bool,
+    collapsed: bool,
+    speaking: bool,
+    muted: bool,
+    deafened: bool,
+    maker: bool,
+    // a room you can see but not join (no Connect, locked, timed out)
+    locked: bool,
+    // as many people as it allows
+    full: bool,
+    // you may join and listen, but not speak
+    listen: bool,
+    // "2/5" when the room has a limit
+    limit: string,
+}
+
+component Icon inherits Path {
+    in property <color> tint: Theme.sec;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: tint;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    width: 18px;
+    height: 18px;
+}
+
+component Logo inherits Path {
+    viewbox-x: 14;
+    viewbox-y: 28;
+    viewbox-width: 228;
+    viewbox-height: 228;
+    fill: Theme.accent;
+    fill-rule: evenodd;
+    commands: "M 84 78 L 172 78 C 181 78 187 81 193 88 L 226 124 C 237 136 237 148 226 159 L 210 175 C 199 186 185 186 175 176 L 166 167 C 162 163 157 161 150 161 L 106 161 C 99 161 94 163 90 167 L 81 176 C 71 186 57 186 46 175 L 30 159 C 19 148 19 136 30 124 L 63 88 C 69 81 75 78 84 78 Z M 68 126 C 70 113 78 104 89 104 C 102 103 112 112 115 125 C 117 132 112 135 107 131 C 101 126 96 122 91 122 C 85 122 80 126 75 131 C 70 135 67 132 68 126 Z M 188 126 C 186 113 178 104 167 104 C 154 103 144 112 141 125 C 139 132 144 135 149 131 C 155 126 160 122 165 122 C 171 122 176 126 181 131 C 186 135 189 132 188 126 Z";
+}
+
+// Avatars and server icons, already round (made in pictures.rs)
+export global Pictures {
+    in property <[image]> list;
+}
+
+// Hugeicons, as in the phone app (apps/mobile/src/ui/icons.generated.ts)
+global Icons {
+    out property <string> mic: "M7 6.5a4.5 4.5 0 0 1 9 0v5a4.5 4.5 0 1 1-9 0z M11.5 19h-.417A7.18 7.18 0 0 1 4 13m7.5 6h.417A7.18 7.18 0 0 0 19 13m-7.5 6v3";
+    out property <string> mic-off: "M8.157 4.157A4.5 4.5 0 0 1 16.5 6.5v5q-.001.467-.092.908M7.5 7.5v4a4.5 4.5 0 0 0 7.422 3.422M2 2l20 20M12 19h-.417A7.18 7.18 0 0 1 4.5 13m7.5 6h.417a7.17 7.17 0 0 0 4.77-1.813M12 19v3m7.5-9a7.2 7.2 0 0 1-.597 1.903";
+    out property <string> head: "M20.085 17c.5-1.5.915-3.563.915-5a9 9 0 1 0-18 0c0 1.437.415 3.5.915 5 M8.977 19.604l-1.738-4.991c-.186-.466-.777-.7-1.264-.583a2.9 2.9 0 0 0-1.828 3.66l.438 1.326a2.88 2.88 0 0 0 3.643 1.836c.461-.196.876-.762.749-1.248M15.024 19.604l1.737-4.991c.186-.466.777-.7 1.264-.583a2.9 2.9 0 0 1 1.828 3.66l-.438 1.326a2.88 2.88 0 0 1-3.643 1.836c-.461-.196-.876-.762-.748-1.248";
+    out property <string> head-off: "M8.977 19.604l-1.738-4.991c-.186-.466-.777-.7-1.264-.583a2.9 2.9 0 0 0-1.828 3.66l.438 1.326a2.88 2.88 0 0 0 3.643 1.836c.461-.196.876-.762.749-1.248 M3 3l18 18M16.206 16.207l-1.182 3.398c-.128.485.287 1.051.748 1.247a2.877 2.877 0 0 0 3.53-1.549M3.915 17C3.415 15.5 3 13.437 3 12a8.97 8.97 0 0 1 2.636-6.364m2.321-1.679A9 9 0 0 1 21 12c0 1.224-.301 2.903-.7 4.3";
+    out property <string> speaker: "M14 14.814V9.186c0-3.145 0-4.717-.925-5.109-.926-.391-2.015.72-4.193 2.945-1.128 1.152-1.771 1.407-3.376 1.407-1.403 0-2.105 0-2.61.344C1.85 9.487 2.01 10.882 2.01 12s-.159 2.513.888 3.227c.504.344 1.206.344 2.609.344 1.605 0 2.248.255 3.376 1.407 2.178 2.224 3.267 3.336 4.193 2.945.925-.392.925-1.964.925-5.11 M17 9c.625.82 1 1.863 1 3s-.375 2.18-1 3M20 7c1.25 1.366 2 3.106 2 5s-.75 3.634-2 5";
+    out property <string> speaker-off: "M14 14.814V9.186c0-3.145 0-4.717-.925-5.109-.926-.391-2.015.72-4.193 2.945-1.128 1.152-1.771 1.407-3.376 1.407-1.403 0-2.105 0-2.61.344C1.85 9.487 2.01 10.882 2.01 12s-.159 2.513.888 3.227c.504.344 1.206.344 2.609.344 1.605 0 2.248.255 3.376 1.407 2.178 2.224 3.267 3.336 4.193 2.945.925-.392.925-1.964.925-5.11 M17 9.5l5 5M22 9.5l-5 5";
+    out property <string> speaker-low: "M19 9c.625.82 1 1.863 1 3s-.375 2.18-1 3 M16 14.814V9.186c0-3.145 0-4.717-.925-5.109-.926-.391-2.015.72-4.193 2.945-1.128 1.152-1.771 1.407-3.376 1.407-1.403 0-2.105 0-2.61.344C3.85 9.487 4.01 10.882 4.01 12s-.159 2.513.888 3.227c.504.344 1.206.344 2.609.344 1.605 0 2.248.255 3.376 1.407 2.178 2.224 3.267 3.336 4.193 2.945.925-.392.925-1.964.925-5.11";
+    out property <string> gear: "M21.318 7.141l-.494-.856c-.373-.648-.56-.972-.878-1.101-.317-.13-.676-.027-1.395.176l-1.22.344c-.459.106-.94.046-1.358-.17l-.337-.194a2 2 0 0 1-.788-.967l-.334-.998c-.22-.66-.33-.99-.591-1.178-.261-.19-.609-.19-1.303-.19h-1.115c-.694 0-1.041 0-1.303.19-.261.188-.37.518-.59 1.178l-.334.998a2 2 0 0 1-.789.967l-.337.195c-.418.215-.9.275-1.358.17l-1.22-.345c-.719-.203-1.078-.305-1.395-.176-.318.129-.505.453-.878 1.1l-.493.857c-.35.608-.525.911-.491 1.234.034.324.268.584.736 1.105l1.031 1.153c.252.319.431.875.431 1.375s-.179 1.056-.43 1.375l-1.032 1.152c-.468.521-.702.782-.736 1.105s.14.627.49 1.234l.494.857c.373.647.56.971.878 1.1s.676.028 1.395-.176l1.22-.344c.459-.105.94-.045 1.359.17l.336.194c.36.23.636.57.788.968l.334.997c.22.66.33.99.591 1.18.262.188.609.188 1.303.188h1.115c.694 0 1.042 0 1.303-.189s.371-.519.59-1.179l.335-.997c.152-.399.428-.738.788-.968l.336-.194c.42-.215.9-.276 1.36-.17l1.22.344c.718.204 1.077.306 1.394.177.318-.13.505-.454.878-1.101l.493-.857c.35-.607.525-.91.491-1.234s-.268-.584-.736-1.105l-1.031-1.152c-.252-.32-.431-.875-.431-1.375s.179-1.056.43-1.375l1.032-1.153c.468-.52.702-.781.736-1.105s-.14-.626-.49-1.234Z M15.52 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z";
+    out property <string> hang: "M4.912 10.541l2.64-2.64a2.08 2.08 0 0 0 .507-2.064c-.17-.571-.362-1.257-.49-1.844C7.453 3.45 6.976 3 6.42 3H4.912c-1.11 0-2.023.904-1.901 2.008.926 8.392 7.59 15.055 15.981 15.981 1.104.122 2.008-.79 2.008-1.9v-1.51c0-.554-.452-1.01-.998-1.11-.603-.109-1.24-.289-1.774-.459-.767-.244-1.619-.072-2.188.496l-2.581 2.582M20 4l-6 6m6 0-6-6";
+    out property <string> back: "M5.5 12.002H19M11 18.002s-6-4.419-6-6 6-6 6-6";
+    out property <string> chevron: "M18 9s-4.419 6-6 6-6-6-6-6";
+    out property <string> chevron-side: "M9 6s6 4.419 6 6-6 6-6 6";
+    out property <string> plus: "M12.001 5v14.002M19.002 12.002H5";
+    out property <string> check: "M5 12.5l4.5 4.5L19 7.5";
+    out property <string> play: "M18.89 12.846c-.353 1.343-2.023 2.292-5.364 4.19-3.23 1.835-4.845 2.752-6.146 2.384a3.25 3.25 0 0 1-1.424-.841C5 17.614 5 15.743 5 12s0-5.614.956-6.579a3.25 3.25 0 0 1 1.424-.84c1.301-.37 2.916.548 6.146 2.383 3.34 1.898 5.011 2.847 5.365 4.19a3.3 3.3 0 0 1 0 1.692Z";
+    out property <string> stop: "M4 12c0-3.771 0-5.657 1.172-6.828S8.229 4 12 4s5.657 0 6.828 1.172S20 8.229 20 12s0 5.657-1.172 6.828S15.771 20 12 20s-5.657 0-6.828-1.172S4 15.771 4 12Z";
+    out property <string> envelope: "M2 6l6.913 3.917c2.549 1.444 3.625 1.444 6.174 0L22 6 M2.016 13.476c.065 3.065.098 4.598 1.229 5.733 1.131 1.136 2.705 1.175 5.854 1.254 1.94.05 3.862.05 5.802 0 3.149-.079 4.723-.118 5.854-1.254 1.131-1.135 1.164-2.668 1.23-5.733.02-.986.02-1.966 0-2.952-.066-3.065-.099-4.598-1.23-5.733-1.131-1.136-2.705-1.175-5.854-1.254a115 115 0 0 0-5.802 0c-3.149.079-4.723.118-5.854 1.254-1.131 1.135-1.164 2.668-1.23 5.733a69 69 0 0 0 0 2.952Z";
+    out property <string> lock: "M12 14.5v3m1-3a1 1 0 1 1-2 0 1 1 0 0 1 2 0M16.5 9V6.5a4.5 4.5 0 1 0-9 0V9 M4.268 18.845c.225 1.67 1.608 2.979 3.292 3.056 1.416.065 2.855.099 4.44.099s3.024-.034 4.44-.1c1.684-.076 3.067-1.385 3.292-3.055.147-1.09.268-2.207.268-3.345s-.121-2.255-.268-3.345c-.225-1.67-1.608-2.979-3.292-3.056A95 95 0 0 0 12 9c-1.585 0-3.024.034-4.44.1-1.684.076-3.067 1.385-3.292 3.055C4.12 13.245 4 14.362 4 15.5s.121 2.255.268 3.345";
+    out property <string> eye: "M21.544 11.045c.304.426.456.64.456.955 0 .316-.152.529-.456.955C20.178 14.871 16.689 19 12 19c-4.69 0-8.178-4.13-9.544-6.045C2.152 12.529 2 12.315 2 12c0-.316.152-.529.456-.955C3.822 9.129 7.311 5 12 5c4.69 0 8.178 4.13 9.544 6.045Z M15 12a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z";
+    out property <string> eye-off: "M19.439 15.439a19.5 19.5 0 0 0 2.105-2.484c.304-.426.456-.64.456-.955 0-.316-.152-.529-.456-.955C20.178 9.129 16.689 5 12 5c-.908 0-1.77.155-2.582.418m-2.67 1.33c-2.017 1.36-3.506 3.195-4.292 4.297-.304.426-.456.64-.456.955 0 .316.152.529.456.955C3.822 14.871 7.311 19 12 19c1.99 0 3.765-.744 5.253-1.747 M9.858 10A2.929 2.929 0 1 0 14 14.142 M3 3l18 18";
+    out property <string> shield: "M18.709 3.495C16.817 2.554 14.5 2 12 2s-4.816.554-6.709 1.495c-.928.462-1.392.693-1.841 1.419S3 6.342 3 7.748v3.49c0 5.683 4.542 8.842 7.173 10.196.734.377 1.1.566 1.827.566s1.093-.189 1.827-.566C16.457 20.08 21 16.92 21 11.237V7.748c0-1.406 0-2.108-.45-2.834s-.913-.957-1.841-1.419 M9 11.5s1.408.252 2 2c0 0 1.5-3 4-4";
+    out property <string> wave: "M9 3v18M6 7v10M12 6v12M15 9v6M18 7v10M21 11v2M3 11v2";
+    // a game controller (after Lucide "gamepad-2", ISC licence): D-pad, two buttons
+    out property <string> gamepad: "M6 11h4M8 9v4M15 12h.01M18 10h.01 M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z";
+}
+
+component Avatar inherits Rectangle {
+    in property <string> initial;
+    in property <color> tint: Theme.accent;
+    in property <int> pic: -1;
+    in property <bool> speaking;
+    in property <bool> square;
+    in property <length> size: 28px;
+    // the green ring sits outside, with a gap in the window colour
+    in property <color> gap: Theme.bg;
+    property <image> picture: pic >= 0 ? Pictures.list[pic] : @image-url("");
+    width: size + 6px;
+    height: size + 6px;
+    border-radius: square ? 9px : self.height / 2;
+    border-width: speaking ? 2px : 0px;
+    border-color: Theme.live;
+    animate border-width { duration: 90ms; }
+    Rectangle {
+        width: size;
+        height: size;
+        border-radius: square ? size * 0.3 : self.height / 2;
+        background: picture.width > 0 ? transparent : tint;
+        if picture.width == 0: Text {
+            text: initial;
+            color: white;
+            font-size: size * 0.42;
+            font-weight: 700;
+        }
+        if picture.width > 0: Image {
+            width: size;
+            height: size;
+            source: picture;
+            image-rendering: smooth;
+        }
+    }
+}
+
+// The phone's call buttons: tonal; "on" (muted, sound off) in danger at
+// 16 %; danger (leave) filled
+// A bare icon you can press: no circle, no square around it. Hover and
+// press change the icon's own colour; on (muted) and danger (leave) are red.
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <bool> danger;
+    in property <bool> on;
+    in property <string> tip;
+    in property <length> size: 36px;
+    in property <length> glyph: 22px;
+    callback clicked;
+    width: size;
+    height: size;
+    background: transparent;
+    accessible-role: button;
+    accessible-label: tip;
+    accessible-action-default => { clicked(); }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+    Icon {
+        width: glyph;
+        height: glyph;
+        commands: icon;
+        stroke-width: 1.7px;
+        tint: danger ? (ta.pressed ? #C24A5C : ta.has-hover ? #FF8A9C : Theme.error)
+            : on ? (ta.has-hover ? #FF8A9C : Theme.error)
+            : ta.pressed ? Theme.sec : ta.has-hover ? white : Theme.icon;
+        animate tint { duration: 100ms; }
+    }
+}
+
+// A choice from a list (microphones, speakers), drawn like our fields;
+// the list opens under it, the chosen one has a check mark
+component Select inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    in property <string> icon;
+    // the window's height: the list opens upwards when it would not fit
+    in property <length> window-height: 10000px;
+    callback selected(int);
+    property <bool> open;
+    property <length> list-height: min(root.model.length * 36px + 10px, 226px);
+    property <bool> upwards: root.absolute-position.y + root.height + 4px + list-height > window-height - 8px;
+    height: 40px;
+    border-radius: 10px;
+    background: Theme.input;
+    border-width: 1px;
+    border-color: open ? Theme.accent : ta.has-hover ? #F0F1F82E : Theme.field-border;
+    animate border-color { duration: 120ms; }
+    accessible-role: combobox;
+    accessible-value: model[current-index];
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open = true; popup.show(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 10px;
+        if icon != "": Icon { y: 11.5px; width: 17px; height: 17px; commands: root.icon; tint: Theme.muted; }
+        Text {
+            text: root.model[root.current-index];
+            color: Theme.ink;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Icon { y: 12px; width: 16px; height: 16px; commands: Icons.chevron; tint: Theme.muted; }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.upwards ? -root.list-height - 4px : root.height + 4px;
+        width: root.width;
+        height: root.list-height;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            border-radius: 12px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000090;
+            clip: true;
+            Flickable {
+                content-height: root.model.length * 36px + 10px;
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 2px;
+                    alignment: start;
+                    for o[i] in root.model: Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        background: i == root.current-index ? Theme.selected : opt.has-hover ? Theme.hover : transparent;
+                        opt := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.current-index = i;
+                                root.open = false;
+                                popup.close();
+                                root.selected(i);
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Text {
+                                text: o;
+                                color: i == root.current-index ? Theme.ink : Theme.sec;
+                                font-weight: i == root.current-index ? 600 : 400;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            if i == root.current-index: Icon { y: 9px; width: 16px; height: 16px; commands: Icons.check; tint: Theme.accent-text; stroke-width: 2px; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A small secondary button: icon and word on the tonal colour
+component SoftButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 32px;
+    width: row.preferred-width;
+    border-radius: 8px;
+    background: active ? #55DCC826 : ta.pressed ? #474B66 : ta.has-hover ? Theme.tonal-hover : Theme.tonal;
+    animate background { duration: 100ms; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 6px;
+        Icon { y: 8px; width: 16px; height: 16px; commands: root.icon; tint: active ? Theme.live : Theme.ink; }
+        Text { text: root.text; color: active ? Theme.live : Theme.ink; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+    }
+}
+
+component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 42px;
+    border-radius: 10px;
+    background: ta.pressed ? #B0124F : ta.has-hover && enabled ? Theme.accent-hover : Theme.accent;
+    opacity: enabled ? 1 : 0.45;
+    animate opacity { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: white;
+        font-weight: 600;
+        font-size: 14px;
+    }
+}
+
+// "Continue with Zrzur": our logo on a calm button, above the email form
+component ZrzurButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 42px;
+    border-radius: 10px;
+    background: ta.pressed ? #474B66 : ta.has-hover && enabled ? Theme.tonal-hover : Theme.tonal;
+    border-width: 1px;
+    border-color: Theme.subtle;
+    opacity: enabled ? 1 : 0.45;
+    animate background { duration: 100ms; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 9px;
+        Logo { y: (parent.height - self.height) / 2; width: 20px; height: 20px; }
+        Text { text: root.text; color: Theme.ink; font-weight: 600; font-size: 14px; vertical-alignment: center; }
+    }
+}
+
+component LinkButton inherits Text {
+    callback clicked;
+    color: ta.has-hover ? Theme.ink : Theme.accent-text;
+    font-size: 13px;
+    accessible-role: button;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Toggle inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    height: hint == "" ? 40px : 56px;
+    accessible-role: checkbox;
+    accessible-checked: checked;
+    accessible-label: text;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.text; color: Theme.ink; font-size: 13px; wrap: word-wrap; }
+            if hint != "": Text { text: root.hint; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+        }
+        Rectangle {
+            width: 36px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: checked ? Theme.accent : Theme.line;
+            animate background { duration: 120ms; }
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: white;
+                x: checked ? parent.width - self.width - 2px : 2px;
+                animate x { duration: 120ms; easing: ease-out; }
+            }
+        }
+    }
+}
+
+component VolumeSlider inherits Rectangle {
+    in-out property <float> value; // 0..2
+    callback changed(float);
+    height: 24px;
+    accessible-role: slider;
+    accessible-value: round(value * 100) + "%";
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line;
+        Rectangle {
+            x: 0;
+            width: parent.width * min(1, root.value / 2);
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+    }
+    Rectangle {
+        x: (parent.width - self.width) * min(1, root.value / 2);
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: white;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                self.set(self.mouse-x);
+            }
+        }
+        moved => { if (self.pressed) { self.set(self.mouse-x); } }
+        function set(x: length) {
+            // snap near 100 %
+            let v = max(0, min(2, x / root.width * 2));
+            root.value = abs(v - 1) < 0.05 ? 1 : v;
+            root.changed(root.value);
+        }
+    }
+}
+
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <InputType> type: InputType.text;
+    in property <length> text-size: 13px;
+    in property <TextHorizontalAlignment> align: left;
+    in property <bool> autofocus;
+    in property <string> icon;
+    in property <length> letters: 0px;
+    in property <length> tall: 40px;
+    in-out property <string> text <=> ti.text;
+    callback accepted;
+    callback edited(string);
+    public function focus-input() { ti.focus(); }
+    property <bool> secret: type == InputType.password;
+    property <bool> shown;
+    property <length> pad-start: icon != "" ? 38px : 12px;
+    property <length> pad-end: secret ? 40px : 12px;
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+    if label != "": Text { text: label; color: Theme.sec; font-size: 11px; font-weight: 600; }
+    box := Rectangle {
+        height: root.tall;
+        border-radius: 10px;
+        background: Theme.input;
+        border-width: 1px;
+        border-color: ti.has-focus ? Theme.accent : hover.has-hover ? #F0F1F82E : Theme.field-border;
+        animate border-color { duration: 120ms; }
+        hover := TouchArea { mouse-cursor: MouseCursor.text; clicked => { ti.focus(); } }
+        if icon != "": Icon {
+            x: 12px;
+            width: 17px;
+            height: 17px;
+            commands: root.icon;
+            tint: ti.has-focus ? Theme.accent-text : #6E7390;
+            animate tint { duration: 120ms; }
+        }
+        if ti.text == "": Text {
+            x: root.pad-start;
+            width: parent.width - root.pad-start - root.pad-end;
+            height: parent.height;
+            text: root.placeholder;
+            letter-spacing: root.letters;
+            color: #6E7390;
+            font-size: root.text-size;
+            vertical-alignment: center;
+            horizontal-alignment: root.align;
+        }
+        ti := TextInput {
+            x: root.pad-start;
+            width: parent.width - root.pad-start - root.pad-end;
+            height: parent.height;
+            single-line: true;
+            letter-spacing: root.letters;
+            input-type: root.secret && root.shown ? InputType.text : root.type;
+            color: Theme.ink;
+            font-size: root.text-size;
+            vertical-alignment: center;
+            horizontal-alignment: root.align;
+            selection-background-color: #E0195F77;
+            selection-foreground-color: white;
+            accepted => { root.accepted(); }
+            edited => { root.edited(self.text); }
+            init => { if root.autofocus { self.focus(); } }
+        }
+        if secret: Rectangle {
+            x: parent.width - 36px;
+            width: 30px;
+            height: 30px;
+            border-radius: 15px;
+            background: eye.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: shown ? "Hide password" : "Show password";
+            eye := TouchArea { mouse-cursor: pointer; clicked => { root.shown = !root.shown; ti.focus(); } }
+            Icon {
+                width: 17px;
+                height: 17px;
+                commands: root.shown ? Icons.eye-off : Icons.eye;
+                tint: eye.has-hover ? Theme.ink : Theme.muted;
+            }
+        }
+    }
+}
+
+// A soft raspberry light behind the logo on the sign-in screens
+component Glow inherits Rectangle {
+    in property <length> size: 150px;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: @radial-gradient(circle, #E0195F47 0%, #E0195F14 40%, #E0195F00 70%);
+}
+
+// A small feature tag under the title (icon and a word)
+component Chip inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    height: 24px;
+    border-radius: 12px;
+    background: #FFFFFF0A;
+    border-width: 1px;
+    border-color: Theme.subtle;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 5px;
+        Icon { y: 5px; width: 14px; height: 14px; commands: root.icon; tint: Theme.accent-text; }
+        Text { text: root.text; color: Theme.sec; font-size: 11px; vertical-alignment: center; }
+    }
+}
+
+// Choose one of a few (Off, Standard, Strong)
+component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in property <int> selected;
+    callback picked(int);
+    height: 34px;
+    border-radius: 10px;
+    background: Theme.input;
+    border-width: 1px;
+    border-color: Theme.field-border;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for o[i] in root.options: Rectangle {
+            border-radius: 7px;
+            background: i == root.selected ? Theme.accent : seg.has-hover ? Theme.hover : transparent;
+            animate background { duration: 140ms; }
+            accessible-role: button;
+            accessible-label: o;
+            accessible-checked: i == root.selected;
+            seg := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+            Text {
+                text: o;
+                color: i == root.selected ? white : Theme.sec;
+                font-size: 12px;
+                font-weight: i == root.selected ? 600 : 500;
+            }
+        }
+    }
+}
+
+component PersonRow inherits Rectangle {
+    in property <Person> person;
+    in-out property <bool> open;
+    callback volume-changed(string, float);
+    callback silence(string, bool);
+    height: open && !person.me ? 66px : 38px;
+    border-radius: 8px;
+    background: ta.has-hover && !person.me ? Theme.subtle : transparent;
+    animate height { duration: 120ms; easing: ease-out; }
+    clip: true;
+    ta := TouchArea {
+        enabled: !person.me;
+        mouse-cursor: person.me ? default : pointer;
+        clicked => { root.open = !root.open; }
+    }
+    VerticalLayout {
+        alignment: start;
+        padding-left: 2px;
+        padding-right: 6px;
+        HorizontalLayout {
+            height: 38px;
+            spacing: 8px;
+            Avatar {
+                y: 2px;
+                size: 28px;
+                gap: Theme.raised;
+                initial: person.initial;
+                tint: person.color;
+                pic: person.pic;
+                speaking: person.speaking;
+            }
+            Text {
+                text: person.name;
+                color: person.silenced ? Theme.muted : person.speaking ? Theme.ink : #DADCE8;
+                font-size: 13px;
+                font-weight: person.speaking ? 600 : 400;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            if person.me: Rectangle {
+                y: 11px;
+                width: you.preferred-width + 10px;
+                height: 16px;
+                border-radius: 4px;
+                background: #33364C;
+                you := Text { text: "you"; color: Theme.sec; font-size: 10px; }
+            }
+            if person.silenced: Icon { y: 11px; commands: Icons.speaker-off; tint: Theme.error; width: 16px; height: 16px; }
+            if person.volume != 1 && !person.me && !open && !person.silenced: Text {
+                text: round(person.volume * 100) + "%";
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            if person.muted && !person.deafened: Icon { y: 11px; commands: Icons.mic-off; tint: Theme.error; width: 16px; height: 16px; }
+            if person.deafened: Icon { y: 11px; commands: Icons.head-off; tint: Theme.error; width: 16px; height: 16px; }
+        }
+        if open && !person.me: HorizontalLayout {
+            padding-left: 38px;
+            spacing: 8px;
+            height: 26px;
+            IconButton {
+                size: 26px;
+                glyph: 17px;
+                icon: person.silenced ? Icons.speaker-off : Icons.speaker;
+                on: person.silenced;
+                tip: person.silenced ? "Unmute for me" : "Mute for me";
+                clicked => { root.silence(person.id, !person.silenced); }
+            }
+            VolumeSlider {
+                height: 26px;
+                opacity: person.silenced ? 0.4 : 1;
+                value: person.volume;
+                changed(v) => { root.volume-changed(person.id, v); }
+            }
+            Text {
+                width: 36px;
+                text: person.silenced ? "Off" : round(person.volume * 100) + "%";
+                color: person.silenced ? Theme.error : Theme.sec;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+component ListRow inherits Rectangle {
+    in property <Row> item;
+    callback clicked(Row);
+    height: item.kind == 3 ? 28px : item.kind == 2 ? 26px : item.kind == 0 ? 36px : 32px;
+    border-radius: 6px;
+    background: (item.kind == 1 || item.kind == 4) && item.active ? Theme.selected
+        : (item.kind != 2 && item.kind != 3) && ta.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: item.name;
+    ta := TouchArea {
+        enabled: item.kind == 0 || item.kind == 1 || item.kind == 4;
+        mouse-cursor: !self.enabled ? default : item.kind == 1 && (item.locked || item.full) && !item.active ? not-allowed : pointer;
+        clicked => { root.clicked(item); }
+    }
+    // section title
+    if item.kind == 3: Text {
+        x: 4px;
+        y: 12px;
+        text: item.name;
+        color: Theme.muted;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+    }
+    // server
+    if item.kind == 0: HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 6px;
+        spacing: 8px;
+        Avatar {
+            y: (36px - self.height) / 2;
+            size: 24px;
+            square: true;
+            initial: item.initial;
+            tint: item.color;
+            pic: item.pic;
+        }
+        Text {
+            text: item.name;
+            color: Theme.ink;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if item.count > 0: Text {
+            text: item.count + " in voice";
+            color: Theme.live;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        Icon {
+            y: 10px;
+            width: 16px;
+            height: 16px;
+            commands: item.collapsed ? Icons.chevron-side : Icons.chevron;
+            tint: Theme.muted;
+        }
+    }
+    // voice channel
+    if item.kind == 1: HorizontalLayout {
+        padding-left: 36px;
+        padding-right: 8px;
+        spacing: 8px;
+        Icon {
+            y: 8px;
+            width: 16px;
+            height: 16px;
+            commands: item.locked ? Icons.lock : item.maker ? Icons.plus : item.listen ? Icons.head : Icons.speaker;
+            tint: item.active ? Theme.live : item.locked ? #5C6079 : Theme.muted;
+        }
+        Text {
+            text: item.name;
+            color: item.locked ? #6E7390 : item.active || ta.has-hover ? Theme.ink : Theme.sec;
+            font-size: 13px;
+            font-weight: item.active ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if item.listen && !item.locked && !item.full: Text {
+            text: "Listen only";
+            color: Theme.muted;
+            font-size: 10.5px;
+            vertical-alignment: center;
+        }
+        if item.full: Rectangle {
+            y: 8px;
+            height: 16px;
+            width: full-text.preferred-width + 12px;
+            border-radius: 8px;
+            background: #F3B96B26;
+            full-text := Text { text: "Full " + item.limit; color: Theme.warning; font-size: 10px; font-weight: 600; }
+        }
+        if !item.full && (item.count > 0 || item.limit != ""): Text {
+            text: item.limit != "" ? item.limit : item.count;
+            color: Theme.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+    // someone in a channel
+    if item.kind == 2: HorizontalLayout {
+        padding-left: 58px;
+        padding-right: 8px;
+        spacing: 6px;
+        Avatar {
+            y: 1px;
+            size: 18px;
+            initial: item.initial;
+            tint: item.color;
+            pic: item.pic;
+            speaking: item.speaking;
+        }
+        Text {
+            text: item.name;
+            color: item.speaking ? Theme.ink : Theme.sec;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if item.muted && !item.deafened: Icon { y: 6px; commands: Icons.mic-off; tint: Theme.error; width: 14px; height: 14px; }
+        if item.deafened: Icon { y: 6px; commands: Icons.head-off; tint: Theme.error; width: 14px; height: 14px; }
+    }
+    // a call in a DM or group
+    if item.kind == 4: HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 8px;
+        spacing: 8px;
+        Avatar {
+            y: (32px - self.height) / 2;
+            size: 22px;
+            initial: item.initial;
+            tint: item.color;
+            pic: item.pic;
+        }
+        Text {
+            text: item.name;
+            color: item.active || ta.has-hover ? Theme.ink : Theme.sec;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: item.active ? "In call" : item.count > 0 ? item.count + " in call" : "";
+            color: Theme.live;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    // space above each group, as the phone's settings
+    height: 26px;
+    vertical-alignment: bottom;
+}
+
+// A settings group: floating colour, soft border, round corners
+component Card inherits Rectangle {
+    border-radius: 14px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    VerticalLayout {
+        padding: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 8px;
+        @children
+    }
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.subtle;
+}
+
+// "Volume" with a slider and its value
+component LevelRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> value: 1;
+    callback changed(float);
+    spacing: 10px;
+    height: 30px;
+    Text { text: label; color: Theme.ink; font-size: 13px; vertical-alignment: center; width: 58px; }
+    VolumeSlider {
+        value: root.value;
+        changed(v) => { root.changed(v); }
+    }
+    Text {
+        width: 40px;
+        text: round(root.value * 100) + "%";
+        color: Theme.sec;
+        font-size: 12px;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+}
+
+// The top of the window, dark like the rest. On macOS the window's own
+// buttons sit on it (left), so it starts after them; it moves the window.
+// Windows: minimize and close in the corner, as Windows draws them
+component WindowButton inherits Rectangle {
+    in property <bool> close;
+    in property <string> tip;
+    callback clicked;
+    width: 46px;
+    height: 34px;
+    background: close && ta.has-hover ? (ta.pressed ? #9B2216 : #C42B1C) : ta.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: tip;
+    accessible-action-default => { clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    // drawn in 10 px lines, like the system's own buttons
+    Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        stroke: close && ta.has-hover ? white : Theme.sec;
+        stroke-width: 1px;
+        commands: close ? "M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5" : "M0 5.5H10";
+    }
+}
+
+component TitleStrip inherits Rectangle {
+    in property <bool> mac;
+    in property <bool> brand: true;
+    callback drag();
+    callback minimize();
+    callback close();
+    height: 34px;
+    background: Theme.app;
+    TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag(); }
+        }
+    }
+    Rectangle {
+        visible: brand;
+        x: mac ? 78px : 12px;
+        // Windows: leave the corner to minimize and close
+        width: parent.width - self.x - (mac ? 10px : 98px);
+        HorizontalLayout {
+            spacing: 7px;
+            Logo { width: 18px; height: 18px; y: 8px; }
+            Text {
+                text: "Zrzur Voice";
+                color: Theme.ink;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            @children
+        }
+    }
+    if !mac: HorizontalLayout {
+        x: parent.width - 92px;
+        width: 92px;
+        WindowButton { tip: "Minimize"; clicked => { root.minimize(); } }
+        WindowButton { close: true; tip: "Close to the tray"; clicked => { root.close(); } }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.subtle; }
+}
+
+export component AppWindow inherits Window {
+    title: "Zrzur Voice";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 340px;
+    preferred-height: 560px;
+    min-width: 300px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-size: 13px;
+
+    // "login", "mfa", "main", "settings"
+    in-out property <string> page: "login";
+    in property <bool> busy;
+    in property <string> error;
+    in property <bool> online;
+    in property <string> me-name;
+    in property <string> me-initial;
+    in property <color> me-color: Theme.accent;
+    in property <bool> me-speaking;
+    in property <int> me-pic: -1;
+    // macOS: the window's buttons are drawn over the top strip
+    in property <bool> mac;
+    callback drag-window();
+    callback minimize-window();
+    callback close-window();
+    in property <string> mfa-hint;
+    // the Zrzur app is installed; a sign-in request waits for Allow there
+    in property <bool> zrzur-app;
+    in property <bool> waiting-zrzur;
+    in-out property <bool> use-recovery;
+
+    in property <bool> in-call;
+    in property <string> call-name;
+    in property <string> call-place;
+    in property <string> call-state;
+    in property <[Person]> people;
+    in property <[Row]> rows;
+    in property <bool> muted;
+    in property <bool> deafened;
+    in property <bool> ptt;
+    in property <string> ptt-label;
+    in property <bool> ptt-held;
+    // what the voice server lets you do in this call
+    in property <bool> can-speak: true;
+    in property <bool> can-hear: true;
+
+    in property <[string]> inputs;
+    in property <[string]> outputs;
+    in-out property <int> input-index;
+    in-out property <int> output-index;
+    in-out property <bool> echo;
+    in property <int> isolation: 2;
+    // voice test in settings
+    in property <bool> hearing-myself;
+    in property <bool> voice-passing;
+    callback hear-myself(bool);
+    callback test-sound();
+    callback isolation-picked(int);
+    callback open-link(string);
+    in-out property <bool> agc;
+    in-out property <bool> high-quality;
+    in-out property <bool> ptt-mode;
+    in-out property <bool> start-minimised;
+    in-out property <bool> open-at-login;
+    in property <float> mic-volume: 1;
+    in property <float> speaker-volume: 1;
+    callback level(string, float);
+    in property <bool> binding;
+    in property <bool> ptt-allowed: true;
+    in property <float> mic-level;
+    in property <string> version;
+
+    callback login(string, string);
+    callback zrzur-sign-in();
+    callback handoff-cancel();
+    callback handoff-in-browser();
+    callback mfa(string, bool);
+    callback back-to-login();
+    callback join(string);
+    callback toggle-server(string);
+    callback leave();
+    callback toggle-mute();
+    callback toggle-deafen();
+    callback volume(string, float);
+    callback silence(string, bool);
+    callback open-settings();
+    callback close-settings();
+    callback pick-input(int);
+    callback pick-output(int);
+    callback option(string, bool);
+    callback bind-ptt();
+    callback sign-out();
+
+    // ---------- start-up (the saved sign-in is read from the keychain) ----------
+    if page == "loading" || page == "login" || page == "mfa": TitleStrip {
+        y: 0;
+        mac: root.mac;
+        brand: false;
+        drag => { drag-window(); }
+        minimize => { minimize-window(); }
+        close => { close-window(); }
+    }
+    if page == "loading": VerticalLayout {
+        y: 34px;
+        height: parent.height - 34px;
+        alignment: center;
+        spacing: 14px;
+        HorizontalLayout {
+            alignment: center;
+            Logo { width: 44px; height: 44px; }
+        }
+        Text {
+            text: "Starting…";
+            color: Theme.muted;
+            font-size: 12px;
+            horizontal-alignment: center;
+        }
+    }
+
+    // ---------- sign in and two-step check ----------
+    if page == "login" || page == "mfa": VerticalLayout {
+        y: 34px;
+        height: parent.height - 34px;
+        padding-left: 26px;
+        padding-right: 26px;
+        padding-top: 4px;
+        padding-bottom: 16px;
+        spacing: 0px;
+
+        // the logo in a soft raspberry light (sign in only)
+        Rectangle {
+            // the code screen is just the code: no picture above it
+            height: page == "login" ? 112px : 64px;
+            if page == "login": Glow { size: 150px; }
+            if page == "login": Logo { width: 58px; height: 58px; }
+        }
+        Text {
+            text: page == "login" ? "Zrzur Voice" : "Two-step check";
+            color: Theme.ink;
+            font-size: 21px;
+            font-weight: 800;
+            letter-spacing: -0.2px;
+            horizontal-alignment: center;
+        }
+        Rectangle { height: 6px; }
+        Text {
+            text: page == "login" ? "Talk with your friends while you play." : use-recovery ? "Enter one of the recovery codes you saved." : mfa-hint;
+            color: Theme.sec;
+            font-size: 12.5px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+        if page == "login": HorizontalLayout {
+            padding-top: 14px;
+            alignment: center;
+            spacing: 6px;
+            Chip { icon: Icons.gamepad; text: "Made for games"; }
+            Chip { icon: Icons.wave; text: "Noise isolation"; }
+        }
+        Rectangle { height: page == "login" ? 18px : 24px; }
+
+        if page == "login" && waiting-zrzur: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 10px;
+            Rectangle {
+                border-radius: 12px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        Logo { width: 22px; height: 22px; }
+                        Text {
+                            text: "Press Allow in Zrzur";
+                            color: Theme.ink;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: zrzur-app
+                            ? "Zrzur opened on this computer. Allow Zrzur Voice there and you're in, no password or code."
+                            : "Your browser opened zrzur.com. Allow Zrzur Voice there and you're in, no password or code.";
+                        color: Theme.sec;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    // waiting: three dots taking turns
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        padding-top: 4px;
+                        for i in 3: Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: Theme.accent;
+                            opacity: mod(animation-tick() / 1ms / 300 - i, 3) < 1 ? 1 : 0.3;
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                LinkButton {
+                    text: "‹ Use email instead";
+                    font-size: 12px;
+                    clicked => { handoff-cancel(); }
+                }
+                if zrzur-app: LinkButton {
+                    text: "Open in browser";
+                    font-size: 12px;
+                    clicked => { handoff-in-browser(); }
+                }
+            }
+        }
+        if page == "login" && !waiting-zrzur: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 10px;
+            ZrzurButton {
+                text: "Continue with Zrzur";
+                enabled: !busy;
+                clicked => { zrzur-sign-in(); }
+            }
+            // "or" between the two ways in
+            HorizontalLayout {
+                spacing: 10px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                Rectangle { y: parent.height / 2; height: 1px; background: Theme.subtle; }
+                Text { text: "or with email"; color: Theme.muted; font-size: 11px; horizontal-stretch: 0; }
+                Rectangle { y: parent.height / 2; height: 1px; background: Theme.subtle; }
+            }
+            email := Field {
+                icon: Icons.envelope;
+                placeholder: "Email";
+                accepted => { password.focus-input(); }
+            }
+            password := Field {
+                icon: Icons.lock;
+                type: InputType.password;
+                placeholder: "Password";
+                accepted => { if !busy && email.text != "" && password.text != "" { login(email.text, password.text); } }
+            }
+            HorizontalLayout {
+                alignment: end;
+                LinkButton {
+                    text: "Forgot password?";
+                    font-size: 12px;
+                    clicked => { open-link("/login/reset"); }
+                }
+            }
+            Rectangle { height: 2px; }
+            PrimaryButton {
+                text: busy ? "Signing in…" : "Sign in";
+                enabled: !busy && email.text != "" && password.text != "";
+                clicked => { login(email.text, password.text); }
+            }
+        }
+        if page == "mfa": VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 12px;
+            code := Field {
+                placeholder: use-recovery ? "xxxx-xxxx" : "000000";
+                text-size: use-recovery ? 16px : 24px;
+                letters: use-recovery ? 1px : 8px;
+                tall: 54px;
+                align: center;
+                autofocus: true;
+                accepted => { if !busy && code.text != "" { mfa(code.text, use-recovery); } }
+                // an app code goes on by itself once all six digits are in
+                edited(t) => {
+                    if !busy && !use-recovery && t.character-count == 6 { mfa(t, false); }
+                }
+            }
+            PrimaryButton {
+                text: busy ? "Checking…" : "Continue";
+                enabled: !busy && code.text != "";
+                clicked => { mfa(code.text, use-recovery); }
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                LinkButton {
+                    text: "‹ Back";
+                    font-size: 12px;
+                    clicked => { back-to-login(); }
+                }
+                LinkButton {
+                    text: use-recovery ? "Use the app code" : "Use a recovery code";
+                    font-size: 12px;
+                    clicked => { use-recovery = !use-recovery; code.text = ""; code.focus-input(); }
+                }
+            }
+        }
+        if error != "": VerticalLayout {
+            vertical-stretch: 0;
+            padding-top: 12px;
+            Rectangle {
+                border-radius: 10px;
+                background: Theme.error-bg;
+                border-width: 1px;
+                border-color: #F2748840;
+                height: err-text.preferred-height + 18px;
+                err-text := Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: error;
+                    color: Theme.error;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; min-height: 12px; }
+        if page == "login": HorizontalLayout {
+            alignment: center;
+            spacing: 4px;
+            Text { text: "New to Zrzur?"; color: Theme.muted; font-size: 12px; }
+            LinkButton { text: "Create an account"; font-size: 12px; font-weight: 600; clicked => { open-link("/login/create"); } }
+        }
+        Rectangle { height: 8px; }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 5px;
+            Icon { y: 1px; width: 12px; height: 12px; commands: Icons.lock; tint: #6E7390; stroke-width: 1.8px; }
+            Text {
+                text: page == "login" ? "Sent only to zrzur.com, never stored here." : "A new code comes every 30 seconds.";
+                color: #6E7390;
+                font-size: 11px;
+            }
+        }
+    }
+
+    // ---------- main ----------
+    if page == "main": VerticalLayout {
+        TitleStrip {
+            mac: root.mac;
+            drag => { drag-window(); }
+            minimize => { minimize-window(); }
+            close => { close-window(); }
+            if !online: Text {
+                text: "Connecting…";
+                color: Theme.warning;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+
+        // the call you are in
+        if in-call: VerticalLayout {
+            vertical-stretch: 0;
+            padding: 10px;
+            padding-bottom: 4px;
+            Rectangle {
+                border-radius: 14px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                VerticalLayout {
+                    alignment: start;
+                    padding: 10px;
+                    padding-bottom: 6px;
+                    spacing: 0px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Icon { y: 0px; commands: Icons.speaker; width: 17px; height: 17px; tint: Theme.live; }
+                        Text {
+                            text: call-name;
+                            color: Theme.ink;
+                            font-weight: 700;
+                            font-size: 13px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: call-state;
+                            color: call-state == "Connected" ? Theme.live : Theme.accent-text;
+                            font-size: 12px;
+                        }
+                    }
+                    if call-place != "": HorizontalLayout {
+                        padding-left: 22px;
+                        Text {
+                            text: call-place;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle { height: 6px; }
+                    for p in people: PersonRow {
+                        person: p;
+                        volume-changed(id, v) => { volume(id, v); }
+                        silence(id, on) => { root.silence(id, on); }
+                    }
+                }
+            }
+        }
+
+        // servers and private calls
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 8px;
+                spacing: 1px;
+                for r in rows: ListRow {
+                    item: r;
+                    clicked(it) => {
+                        if it.kind == 0 { toggle-server(it.id); }
+                        if it.kind == 1 || it.kind == 4 { join(it.id); }
+                    }
+                }
+                if rows.length == 0: VerticalLayout {
+                    padding: 28px;
+                    spacing: 10px;
+                    Text {
+                        text: online ? "No voice channels yet" : "Loading your servers…";
+                        color: Theme.sec;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+                    if online: Text {
+                        text: "Voice channels of your servers and calls with friends show here.";
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if error != "": Rectangle {
+            height: err.preferred-height + 14px;
+            background: Theme.error-bg;
+            err := Text {
+                x: 12px;
+                width: parent.width - 24px;
+                text: error;
+                color: Theme.error;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        // your bar, drawn like the Zrzur app's: your picture, name and what
+        // your voice does now on the left, plain icons on the right
+        Rectangle {
+            height: 66px;
+            background: Theme.app;
+            Rectangle {
+                x: 8px;
+                y: 4px;
+                width: parent.width - 16px;
+                height: 54px;
+                border-radius: 12px;
+                background: Theme.input;
+                border-width: 1px;
+                border-color: in-call && ptt && ptt-held ? Theme.live : Theme.subtle;
+                animate border-color { duration: 90ms; }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 6px;
+                    spacing: 2px;
+                    Rectangle {
+                        width: 40px;
+                        Avatar {
+                            x: 0;
+                            y: (parent.height - self.height) / 2;
+                            size: 32px;
+                            gap: Theme.input;
+                            initial: me-initial;
+                            tint: me-color;
+                            pic: me-pic;
+                            speaking: me-speaking;
+                        }
+                        // online dot on the corner of your picture
+                        Rectangle {
+                            x: 24px;
+                            y: parent.height / 2 + 7px;
+                            width: 12px;
+                            height: 12px;
+                            border-radius: 6px;
+                            background: Theme.input;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: online ? Theme.live : Theme.warning;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        padding-left: 4px;
+                        spacing: 1px;
+                        Text {
+                            text: me-name;
+                            color: Theme.ink;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: !online ? "Connecting…"
+                                : !in-call ? "Not in a call"
+                                : !can-hear ? "Sound off by a moderator"
+                                : !can-speak ? "Listening only"
+                                : deafened ? "Sound off" : muted ? "Muted"
+                                : ptt ? (ptt-held ? "Talking" : ptt-label == "" ? "Push to talk: no key set" : "Hold " + ptt-label + " to talk")
+                                : "Voice on";
+                            color: !online || (in-call && (!can-speak || !can-hear)) ? Theme.warning
+                                : in-call && (muted || deafened) ? Theme.error
+                                : in-call && (!ptt || ptt-held) ? Theme.live : Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        size: 34px;
+                        glyph: 20px;
+                        icon: muted || deafened || (in-call && !can-speak) ? Icons.mic-off : Icons.mic;
+                        on: muted || deafened || (in-call && !can-speak);
+                        opacity: in-call && !can-speak ? 0.5 : 1;
+                        tip: in-call && !can-speak ? "You can only listen here" : muted ? "Unmute" : "Mute";
+                        clicked => { toggle-mute(); }
+                    }
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        size: 34px;
+                        glyph: 20px;
+                        icon: deafened ? Icons.head-off : Icons.head;
+                        on: deafened;
+                        tip: deafened ? "Turn sound on" : "Turn sound off";
+                        clicked => { toggle-deafen(); }
+                    }
+                    IconButton {
+                        y: (parent.height - self.height) / 2;
+                        size: 34px;
+                        glyph: 20px;
+                        icon: Icons.gear;
+                        tip: "Settings";
+                        clicked => { open-settings(); }
+                    }
+                    if in-call: IconButton {
+                        y: (parent.height - self.height) / 2;
+                        size: 34px;
+                        glyph: 20px;
+                        icon: Icons.hang;
+                        danger: true;
+                        tip: "Leave call";
+                        clicked => { leave(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- settings ----------
+    if page == "settings": VerticalLayout {
+        TitleStrip {
+            mac: root.mac;
+            drag => { drag-window(); }
+            minimize => { minimize-window(); }
+            close => { close-window(); }
+        }
+        Rectangle {
+            height: 46px;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 12px;
+                spacing: 8px;
+                IconButton { y: 7px; size: 32px; glyph: 18px; icon: Icons.back; tip: "Back"; clicked => { close-settings(); } }
+                Text { text: "Voice settings"; color: Theme.ink; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 14px;
+                spacing: 6px;
+
+                SectionTitle { text: "MICROPHONE"; }
+                Card {
+                    Select {
+                        icon: Icons.mic;
+                        window-height: root.height;
+                        model: inputs;
+                        current-index <=> input-index;
+                        selected(i) => { pick-input(i); }
+                    }
+                    LevelRow {
+                        label: "Volume";
+                        value: mic-volume;
+                        changed(v) => { level("mic-volume", v); }
+                    }
+                    // live meter: speak and watch it move
+                    VerticalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.tonal;
+                            Rectangle {
+                                x: 0;
+                                width: parent.width * mic-level;
+                                border-radius: 3px;
+                                background: mic-level > 0.92 ? Theme.warning : Theme.live;
+                                animate width { duration: 80ms; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            // with Strong isolation: is your voice going out
+                            // now, or is what the mic hears being cut?
+                            Rectangle {
+                                y: 4px;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: voice-passing ? Theme.live : #5C6079;
+                                animate background { duration: 120ms; }
+                            }
+                            Text {
+                                text: voice-passing ? "Your voice gets through."
+                                    : isolation == 2 && !high-quality ? "Silent: noise around you is cut."
+                                    : "Speak to test your microphone.";
+                                color: voice-passing ? Theme.live : Theme.muted;
+                                font-size: 11px;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    Divider {}
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Hear yourself"; color: Theme.ink; font-size: 13px; }
+                            Text {
+                                text: "As friends hear you. Use headphones.";
+                                color: Theme.muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                        SoftButton {
+                            y: 4px;
+                            icon: hearing-myself ? Icons.stop : Icons.play;
+                            text: hearing-myself ? "Stop" : "Start";
+                            active: hearing-myself;
+                            clicked => { hear-myself(!hearing-myself); }
+                        }
+                    }
+                }
+
+                SectionTitle { text: "NOISE ISOLATION"; }
+                Card {
+                    VerticalLayout {
+                        spacing: 8px;
+                        padding-top: 4px;
+                        Segmented {
+                            options: ["Off", "Standard", "Strong"];
+                            selected: high-quality ? 0 : isolation;
+                            picked(i) => { isolation-picked(i); }
+                        }
+                        Text {
+                            text: high-quality ? "Off while music quality is on."
+                                : isolation == 2 ? "Only your voice gets through. Keys, mouse clicks, fans, the game and people around you are cut out between words."
+                                : isolation == 1 ? "Takes out steady noise: fans, hum and air."
+                                : "Your microphone as it is.";
+                            color: isolation == 2 && !high-quality ? Theme.live : Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                SectionTitle { text: "SPEAKERS OR HEADSET"; }
+                Card {
+                    Select {
+                        icon: Icons.speaker;
+                        window-height: root.height;
+                        model: outputs;
+                        current-index <=> output-index;
+                        selected(i) => { pick-output(i); }
+                    }
+                    LevelRow {
+                        label: "Volume";
+                        value: speaker-volume;
+                        changed(v) => { level("speaker-volume", v); }
+                    }
+                    Divider {}
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: "Test sound"; color: Theme.ink; font-size: 13px; }
+                            Text { text: "Plays a short sound here."; color: Theme.muted; font-size: 11px; }
+                        }
+                        SoftButton {
+                            y: 4px;
+                            icon: Icons.play;
+                            text: "Play";
+                            clicked => { test-sound(); }
+                        }
+                    }
+                }
+
+                SectionTitle { text: "VOICE"; }
+                Card {
+                    Toggle {
+                        text: "Echo cancellation";
+                        hint: "Needed when you use speakers, not a headset.";
+                        checked <=> echo;
+                        toggled(v) => { option("echo", v); }
+                    }
+                    Divider {}
+                    Toggle {
+                        text: "Automatic volume";
+                        hint: "Keeps your voice at the same loudness.";
+                        checked <=> agc;
+                        toggled(v) => { option("agc", v); }
+                    }
+                    Divider {}
+                    Toggle {
+                        text: "Music quality";
+                        hint: "128 kbps and no voice filters. Rejoins the call.";
+                        checked <=> high-quality;
+                        toggled(v) => { option("high-quality", v); }
+                    }
+                }
+
+                SectionTitle { text: "PUSH TO TALK"; }
+                Card {
+                    Toggle {
+                        text: "Push to talk";
+                        hint: "Your voice goes out only while you hold the key, even inside a game.";
+                        checked <=> ptt-mode;
+                        toggled(v) => { option("ptt", v); }
+                    }
+                    if ptt-mode: Divider {}
+                    if ptt-mode: HorizontalLayout {
+                        spacing: 8px;
+                        height: 36px;
+                        Text { text: "Key"; color: Theme.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 150px;
+                            border-radius: 10px;
+                            background: binding ? Theme.error-bg : kta.has-hover ? Theme.tonal-hover : Theme.tonal;
+                            border-width: 1px;
+                            border-color: binding ? Theme.accent : transparent;
+                            kta := TouchArea { mouse-cursor: pointer; clicked => { bind-ptt(); } }
+                            Text {
+                                text: binding ? "Press a key or mouse button…" : ptt-label == "" ? "Choose a key" : ptt-label;
+                                color: binding ? Theme.accent-text : Theme.ink;
+                                font-size: binding ? 11px : 12px;
+                                font-weight: 600;
+                            }
+                        }
+                    }
+                    if ptt-mode && !ptt-allowed: Text {
+                        text: "macOS asks first: System Settings → Privacy & Security → Input Monitoring → turn on Zrzur Voice.";
+                        color: Theme.accent-text;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                SectionTitle { text: "APP"; }
+                Card {
+                    Toggle {
+                        text: "Open when the computer starts";
+                        checked <=> open-at-login;
+                        toggled(v) => { option("open-at-login", v); }
+                    }
+                    Divider {}
+                    Toggle {
+                        text: "Start hidden in the tray";
+                        hint: "Closing the window keeps you in the call.";
+                        checked <=> start-minimised;
+                        toggled(v) => { option("start-minimised", v); }
+                    }
+                }
+
+                SectionTitle { text: "ACCOUNT"; }
+                Card {
+                    HorizontalLayout {
+                        spacing: 10px;
+                        height: 40px;
+                        Avatar {
+                            y: (40px - self.height) / 2;
+                            size: 28px;
+                            gap: Theme.card;
+                            initial: me-initial;
+                            tint: me-color;
+                            pic: me-pic;
+                        }
+                        Text {
+                            text: me-name;
+                            color: Theme.ink;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Rectangle {
+                            width: so.preferred-width + 24px;
+                            y: 4px;
+                            height: 32px;
+                            border-radius: 10px;
+                            background: sota.has-hover ? Theme.error-bg : Theme.tonal;
+                            sota := TouchArea { mouse-cursor: pointer; clicked => { sign-out(); } }
+                            so := Text { text: "Sign out"; color: Theme.error; font-size: 12px; font-weight: 600; }
+                        }
+                    }
+                }
+                Text {
+                    text: "Zrzur Voice " + version;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

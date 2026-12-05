@@ -1,0 +1,1688 @@
+//! Zrzur Voice: a small voice-only Zrzur app for people who are gaming.
+//!
+//! One task (the controller) owns all state. The window, the tray, the
+//! push-to-talk key, the events socket and the call send it messages; after
+//! each change it sends the window a fresh view.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod api;
+mod audio;
+mod autostart;
+mod gateway;
+mod memory;
+mod perms;
+mod reopen;
+mod model;
+mod pictures;
+mod session;
+mod settings;
+mod tray;
+mod voice;
+mod zrzur_app;
+
+use api::{Api, LoginResult, ServerConfig, Session};
+use gateway::GatewayEvent;
+use model::{Change, ChannelKind, Model};
+use settings::Settings;
+use slint::{Color, ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use voice::{Call, CallEvent, Devices};
+use zrzur_hotkey::Input;
+
+slint::include_modules!();
+
+enum Cmd {
+    Login(String, String),
+    Mfa(String, bool),
+    LoginDone(anyhow::Result<LoginResult>),
+    BackToLogin,
+    /// "Continue with Zrzur": ask the Zrzur app (or website) to sign us in
+    ZrzurSignIn,
+    HandoffStarted(anyhow::Result<api::Handoff>),
+    /// The request's number, and how it ended
+    HandoffDone(u64, anyhow::Result<Session>),
+    HandoffCancel,
+    /// Open the request on the website instead of the Zrzur app
+    HandoffInBrowser,
+    /// Whether the Zrzur app is installed (looked up at start)
+    ZrzurApp(bool),
+    SignOut,
+    Gateway(GatewayEvent),
+    Config(ServerConfig),
+    VoiceLevels(Vec<(u32, u64)>),
+    User(serde_json::Value),
+    Join(String),
+    Rejoin(String),
+    Joined(String, anyhow::Result<Call>),
+    Leave,
+    CallEvent(CallEvent),
+    ToggleMute,
+    ToggleDeafen,
+    ToggleServer(String),
+    Volume(String, f32),
+    /// Mute or unmute a person for yourself only
+    Silence(String, bool),
+    /// "mic-volume" or "speaker-volume", 0..2
+    Level(String, f32),
+    OpenSettings,
+    CloseSettings,
+    PickInput(usize),
+    PickOutput(usize),
+    Option(String, bool),
+    /// Noise isolation 0 off, 1 standard, 2 strong
+    Isolation(i32),
+    /// Open a page of the Zrzur website in the browser
+    OpenLink(String),
+    /// Give unused memory back to the system (a moment after this)
+    Trim,
+    /// Settings: hear yourself, play a test sound
+    HearMyself(bool),
+    TestSound,
+    BindPtt,
+    Bound(Input),
+    PttHeld(bool),
+    Tick,
+    ClearError(u64),
+    Quit,
+}
+
+type Tx = mpsc::UnboundedSender<Cmd>;
+
+/// What the window shows, built by the controller and applied on the UI thread.
+struct View {
+    page: &'static str,
+    busy: bool,
+    error: String,
+    online: bool,
+    me_name: String,
+    me_color: Color,
+    me_pic: i32,
+    me_speaking: bool,
+    mfa_hint: String,
+    zrzur_app: bool,
+    waiting_zrzur: bool,
+    use_recovery: Option<bool>,
+    in_call: bool,
+    call_name: String,
+    call_place: String,
+    call_state: String,
+    people: Vec<Person>,
+    rows: Vec<Row>,
+    muted: bool,
+    deafened: bool,
+    ptt: bool,
+    ptt_label: String,
+    ptt_held: bool,
+    can_speak: bool,
+    can_hear: bool,
+    inputs: Vec<SharedString>,
+    outputs: Vec<SharedString>,
+    input_index: i32,
+    output_index: i32,
+    settings: Settings,
+    binding: bool,
+    ptt_allowed: bool,
+    mic_level: f32,
+    hearing_myself: bool,
+    voice_passing: bool,
+}
+
+const PALETTE: [(u8, u8, u8); 8] = [
+    (0xE0, 0x19, 0x5F),
+    (0x2F, 0x6F, 0xD6),
+    (0x7B, 0x3F, 0xBF),
+    (0x1F, 0x8F, 0x7A),
+    (0xC2, 0x33, 0x7A),
+    (0xD9, 0x82, 0x2B),
+    (0x3B, 0x8E, 0xA5),
+    (0x8E, 0x5B, 0xD8),
+];
+
+fn tint(id: &str) -> Color {
+    let h = id.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let (r, g, b) = PALETTE[(h % PALETTE.len() as u32) as usize];
+    Color::from_rgb_u8(r, g, b)
+}
+
+fn initial(name: &str) -> SharedString {
+    name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into()
+}
+
+struct Controller {
+    tx: Tx,
+    ui: slint::Weak<AppWindow>,
+    api: Api,
+    session: Option<Session>,
+    config: Option<ServerConfig>,
+    model: Model,
+    settings: Settings,
+    shared: Arc<audio::Shared>,
+    gateway: Option<tokio::task::JoinHandle<()>>,
+    online: bool,
+    page: &'static str,
+    busy: bool,
+    error: String,
+    error_id: u64,
+    mfa_ticket: Option<String>,
+    mfa_methods: Vec<String>,
+    /// The call we are in, and the channel we are joining or in
+    call: Option<Call>,
+    call_channel: Option<String>,
+    call_state: String,
+    leaving_on_purpose: bool,
+    speakers: HashSet<String>,
+    muted: bool,
+    deafened: bool,
+    ptt_held: bool,
+    can_speak: bool,
+    can_hear: bool,
+    ptt_allowed: bool,
+    binding: Arc<AtomicBool>,
+    ptt_key: Arc<parking_lot::Mutex<Option<Input>>>,
+    fetching: HashSet<String>,
+    voice_levels: Vec<(u32, u64)>,
+    /// Device names, read when Settings opens (not on every refresh)
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    last_local_speaking: bool,
+    tick_on: Arc<AtomicBool>,
+    ticking: Arc<AtomicBool>,
+    /// Picture key ("avatars/<file>") -> its place in the window's list
+    pics: parking_lot::Mutex<std::collections::HashMap<String, i32>>,
+    /// Times we went back into a dropped call since it last connected
+    rejoins: u32,
+    hearing_myself: bool,
+    /// The microphone, open while Settings shows (and no call), for the meter
+    mic_test: Option<audio::Engine>,
+    /// The Zrzur app is installed: "Continue with Zrzur" asks it
+    zrzur_app: bool,
+    /// A sign-in request waiting for Allow in the Zrzur app or website
+    handoff: Option<api::Handoff>,
+    /// Bumped on every new or cancelled request, so an old one's answer is dropped
+    handoff_number: Arc<std::sync::atomic::AtomicU64>,
+    /// "Continue with Zrzur" already started by itself once
+    handoff_tried: bool,
+}
+
+thread_local! {
+    /// The pictures the window shows, by place (UI thread only)
+    static PICTURES: std::rc::Rc<VecModel<slint::Image>> = std::rc::Rc::new(VecModel::default());
+}
+
+fn set_picture(slot: i32, buf: slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
+    PICTURES.with(|list| {
+        let slot = slot as usize;
+        while list.row_count() <= slot {
+            list.push(slint::Image::default());
+        }
+        list.set_row_data(slot, slint::Image::from_rgba8(buf));
+    });
+}
+
+impl Controller {
+    /// The place of a picture in the window's list; the first ask starts
+    /// the download. -1: no picture (the initial is shown).
+    fn picture(&self, key: String, url: String, shape: pictures::Shape) -> i32 {
+        let mut pics = self.pics.lock();
+        if let Some(&slot) = pics.get(&key) {
+            return slot;
+        }
+        let slot = pics.len() as i32;
+        pics.insert(key, slot);
+        let api = self.api.clone();
+        tokio::spawn(async move {
+            let bytes = match api.picture(&url).await {
+                Ok(b) => b,
+                Err(e) => return log::debug!("picture {url}: {e:#}"),
+            };
+            match tokio::task::spawn_blocking(move || pictures::prepare(&bytes, shape)).await {
+                Ok(Ok(buf)) => {
+                    let _ = slint::invoke_from_event_loop(move || set_picture(slot, buf));
+                }
+                Ok(Err(e)) => log::debug!("picture {url}: {e:#}"),
+                Err(_) => {}
+            }
+        });
+        slot
+    }
+
+    fn user_pic(&self, id: &str) -> i32 {
+        let (Some(cfg), Some(user)) = (&self.config, self.model.users.get(id)) else { return -1 };
+        let (key, url) = match &user.avatar {
+            Some(f) => (format!("avatars/{f}"), format!("{}/avatars/{f}", cfg.files)),
+            None => (format!("default/{id}"), format!("{}/users/{id}/default_avatar", api::API_URL)),
+        };
+        self.picture(key, url, pictures::Shape::Circle)
+    }
+
+    fn server_pic(&self, server: &model::Server) -> i32 {
+        let (Some(cfg), Some(f)) = (&self.config, &server.icon) else { return -1 };
+        self.picture(format!("icons/{f}"), format!("{}/icons/{f}", cfg.files), pictures::Shape::Rounded)
+    }
+
+    fn view(&self) -> View {
+        let m = &self.model;
+        let in_call = self.call_channel.is_some();
+        let local_speaking = self.call.is_some() && self.shared.speaking.load(Ordering::Relaxed);
+        let speaking = |id: &str, ch: &str| {
+            self.call_channel.as_deref() == Some(ch)
+                && (self.speakers.contains(id) || (id == m.me && local_speaking))
+        };
+
+        let mut people = Vec::new();
+        let (mut call_name, mut call_place) = (String::new(), String::new());
+        if let Some(ch) = &self.call_channel {
+            if let Some(c) = m.channels.get(ch) {
+                call_name = m.call_name(c);
+                call_place = match &c.kind {
+                    ChannelKind::Voice { .. } => m.server_of(ch).map(|s| s.name.clone()).unwrap_or_default(),
+                    ChannelKind::DirectMessage { .. } => "Direct call".into(),
+                    ChannelKind::Group { .. } => "Group call".into(),
+                    ChannelKind::Other => String::new(),
+                };
+            }
+            let mut list: Vec<_> = m.voice.get(ch).cloned().unwrap_or_default();
+            if self.call.is_some() && !list.iter().any(|p| p.id == m.me) {
+                list.push(model::Participant { id: m.me.clone(), joined_at: i64::MAX, publishing: true, receiving: true });
+            }
+            for p in list {
+                let me = p.id == m.me;
+                let name = m.user_name(&p.id);
+                people.push(Person {
+                    id: p.id.clone().into(),
+                    initial: initial(&name),
+                    name: name.into(),
+                    color: tint(&p.id),
+                    pic: self.user_pic(&p.id),
+                    speaking: speaking(&p.id, ch),
+                    muted: if me { self.muted || self.deafened } else { !p.publishing },
+                    deafened: if me { self.deafened } else { !p.receiving },
+                    me,
+                    volume: self.settings.volume(&p.id),
+                    silenced: !me && self.settings.silenced.contains(&p.id),
+                });
+            }
+        }
+
+        let person_rows = |ch: &str, out: &mut Vec<Row>| {
+            for p in m.voice.get(ch).into_iter().flatten() {
+                let name = m.user_name(&p.id);
+                let me = p.id == m.me;
+                out.push(Row {
+                    kind: 2,
+                    id: p.id.clone().into(),
+                    initial: initial(&name),
+                    name: name.into(),
+                    color: tint(&p.id),
+                    pic: self.user_pic(&p.id),
+                    count: 0,
+                    active: false,
+                    collapsed: false,
+                    speaking: speaking(&p.id, ch),
+                    muted: if me && self.call.is_some() { self.muted || self.deafened } else { !p.publishing },
+                    deafened: if me && self.call.is_some() { self.deafened } else { !p.receiving },
+                    maker: false,
+                    ..Default::default()
+                });
+            }
+        };
+        let count = |ch: &str| m.voice.get(ch).map(|l| l.len()).unwrap_or(0) as i32;
+
+        let mut rows = Vec::new();
+        // calls in DMs and groups that are going on now
+        let mut calls: Vec<_> = m
+            .channels
+            .values()
+            .filter(|c| matches!(c.kind, ChannelKind::DirectMessage { .. } | ChannelKind::Group { .. }))
+            .filter(|c| count(&c.id) > 0 || self.call_channel.as_deref() == Some(c.id.as_str()))
+            .collect();
+        calls.sort_by(|a, b| a.id.cmp(&b.id));
+        if !calls.is_empty() {
+            rows.push(Row { kind: 3, name: "PRIVATE CALLS".into(), pic: -1, ..Default::default() });
+            for c in calls {
+                let other = match &c.kind {
+                    ChannelKind::DirectMessage { recipients } | ChannelKind::Group { recipients } => {
+                        recipients.iter().find(|r| **r != m.me).cloned().unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                let name = m.call_name(c);
+                rows.push(Row {
+                    kind: 4,
+                    id: c.id.clone().into(),
+                    initial: initial(&name),
+                    color: tint(&other),
+                    pic: self.user_pic(&other),
+                    name: name.into(),
+                    count: count(&c.id),
+                    active: self.call_channel.as_deref() == Some(c.id.as_str()),
+                    ..Default::default()
+                });
+                // a DM row already shows the other person; groups list everyone
+                if matches!(c.kind, ChannelKind::Group { .. }) {
+                    person_rows(&c.id, &mut rows);
+                }
+            }
+        }
+        let mut first_server = true;
+        for s in &m.servers {
+            let voice: Vec<_> = s
+                .channels
+                .iter()
+                .filter_map(|id| m.channels.get(id))
+                .filter(|c| matches!(c.kind, ChannelKind::Voice { .. }))
+                .collect();
+            if voice.is_empty() {
+                continue;
+            }
+            if first_server {
+                rows.push(Row { kind: 3, name: "SERVERS".into(), pic: -1, ..Default::default() });
+                first_server = false;
+            }
+            let collapsed = self.settings.collapsed.contains(&s.id);
+            rows.push(Row {
+                kind: 0,
+                id: s.id.clone().into(),
+                initial: initial(&s.name),
+                name: s.name.clone().into(),
+                color: tint(&s.id),
+                pic: self.server_pic(s),
+                count: voice.iter().map(|c| count(&c.id)).sum(),
+                collapsed,
+                ..Default::default()
+            });
+            if collapsed {
+                continue;
+            }
+            for c in voice {
+                let maker = matches!(c.kind, ChannelKind::Voice { maker: true, .. });
+                let active = self.call_channel.as_deref() == Some(c.id.as_str());
+                // the room you are in stays open to you whatever changes
+                let access = if active { model::Access::Open } else { m.access(&c.id) };
+                let limit = c.rules.max_users.map(|max| format!("{}/{}", count(&c.id), max)).unwrap_or_default();
+                rows.push(Row {
+                    kind: 1,
+                    id: c.id.clone().into(),
+                    name: c.name.clone().into(),
+                    count: count(&c.id),
+                    active,
+                    maker,
+                    pic: -1,
+                    locked: matches!(access, model::Access::Closed(_)),
+                    full: access == model::Access::Full,
+                    listen: access == model::Access::ListenOnly || (active && !self.can_speak),
+                    limit: limit.into(),
+                    ..Default::default()
+                });
+                // the call card already lists the room you are in
+                if self.call_channel.as_deref() != Some(c.id.as_str()) {
+                    person_rows(&c.id, &mut rows);
+                }
+            }
+        }
+
+        let key = Input::from_code(&self.settings.ptt_key);
+        let (inputs, outputs) = (&self.inputs, &self.outputs);
+        let index = |list: &[String], name: &str| {
+            list.iter().position(|n| n == name).map(|i| i as i32 + 1).unwrap_or(0)
+        };
+        let with_default = |list: &[String]| {
+            std::iter::once(SharedString::from("System default")).chain(list.iter().map(|s| s.into())).collect()
+        };
+
+        View {
+            page: self.page,
+            busy: self.busy,
+            error: self.error.clone(),
+            online: self.online,
+            me_name: if m.me.is_empty() { String::new() } else { m.user_name(&m.me) },
+            me_color: tint(&m.me),
+            me_pic: self.user_pic(&m.me),
+            me_speaking: local_speaking && !self.muted && !self.deafened,
+            mfa_hint: "Enter the 6-digit code from your authenticator app.".into(),
+            zrzur_app: self.zrzur_app,
+            waiting_zrzur: self.handoff.is_some(),
+            use_recovery: None,
+            in_call,
+            call_name,
+            call_place,
+            call_state: self.call_state.clone(),
+            people,
+            rows,
+            muted: self.muted,
+            deafened: self.deafened,
+            ptt: self.settings.push_to_talk,
+            ptt_label: key.map(|k| k.label()).unwrap_or_default(),
+            ptt_held: self.ptt_held,
+            can_speak: self.can_speak,
+            can_hear: self.can_hear,
+            input_index: index(inputs, &self.settings.input),
+            output_index: index(outputs, &self.settings.output),
+            inputs: with_default(inputs),
+            outputs: with_default(outputs),
+            settings: self.settings.clone(),
+            binding: self.binding.load(Ordering::Relaxed),
+            ptt_allowed: self.ptt_allowed,
+            // decibels, as people hear it: -60 dB empty, 0 dB full
+            mic_level: ((20.0 * self.shared.level().max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0),
+            hearing_myself: self.hearing_myself,
+            // what goes out has a voice in it (after isolation and the gate)
+            voice_passing: self.shared.speaking.load(Ordering::Relaxed),
+        }
+    }
+
+    fn render(&self) {
+        let view = self.view();
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                apply(&ui, view);
+            }
+        });
+    }
+
+    fn show_error(&mut self, text: impl Into<String>) {
+        self.error = text.into();
+        self.error_id += 1;
+        let (tx, id) = (self.tx.clone(), self.error_id);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let _ = tx.send(Cmd::ClearError(id));
+        });
+    }
+
+    /// Settings without a call: open the microphone for the meter only
+    /// (nothing is sent anywhere).
+    fn sync_mic_test(&mut self) {
+        let want = self.page == "settings" && self.call.is_none() && self.call_channel.is_none();
+        self.mic_test = None;
+        if want {
+            let (frames, _) = mpsc::channel(1);
+            self.mic_test =
+                Some(audio::start(self.shared.clone(), self.settings.input.clone(), self.settings.output.clone(), frames));
+        }
+    }
+
+    fn sync_audio_flags(&self) {
+        self.shared.set_volumes(self.settings.mic_volume, self.settings.speaker_volume);
+        // the voice server decides whether you may speak in this room
+        self.shared.transmit.store(!self.muted && !self.deafened && self.can_speak, Ordering::Relaxed);
+        self.shared.ptt_mode.store(self.settings.push_to_talk, Ordering::Relaxed);
+        self.shared.ptt_open.store(self.ptt_held, Ordering::Relaxed);
+        self.shared.deafened.store(self.deafened, Ordering::Relaxed);
+        let strong = self.settings.isolation >= 2 && !self.settings.high_quality;
+        self.shared.rnnoise.store(strong, Ordering::Relaxed);
+        self.shared.gate.store(strong, Ordering::Relaxed);
+    }
+
+    fn start_session(&mut self, session: Session) {
+        self.api = self.api.with_token(Some(session.token.clone()));
+        self.model = Model { me: session.user_id.clone(), ..Default::default() };
+        self.session = Some(session.clone());
+        self.page = "main";
+        self.error.clear();
+        let (tx, api) = (self.tx.clone(), self.api.clone());
+        let task = tokio::spawn(async move {
+            // the socket address comes from the server's config
+            let mut wait = 1;
+            let config = loop {
+                match api.config().await {
+                    Ok(c) => break c,
+                    Err(e) => {
+                        log::warn!("config: {e:#}");
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        wait = (wait * 2).min(30);
+                    }
+                }
+            };
+            let ws = config.ws.clone();
+            let _ = tx.send(Cmd::Config(config));
+            if let Ok(levels) = api.voice_levels().await {
+                let _ = tx.send(Cmd::VoiceLevels(levels));
+            }
+            let (gtx, mut grx) = mpsc::unbounded_channel();
+            let socket = tokio::spawn(gateway::run(ws, session.token, gtx));
+            while let Some(e) = grx.recv().await {
+                if tx.send(Cmd::Gateway(e)).is_err() {
+                    break;
+                }
+            }
+            socket.abort();
+        });
+        if let Some(old) = self.gateway.replace(task) {
+            old.abort();
+        }
+    }
+
+    async fn sign_out(&mut self, tell_server: bool) {
+        self.leave_call().await;
+        if tell_server {
+            let _ = self.api.logout().await;
+        }
+        session::clear();
+        if let Some(g) = self.gateway.take() {
+            g.abort();
+        }
+        self.session = None;
+        self.api = self.api.with_token(None);
+        self.model = Model::default();
+        self.online = false;
+        self.page = "login";
+    }
+
+    async fn leave_call(&mut self) {
+        self.leaving_on_purpose = true;
+        if let Some(call) = self.call.take() {
+            call.leave().await;
+        }
+        self.call_channel = None;
+        self.call_state.clear();
+        self.speakers.clear();
+        self.ptt_held = false;
+        self.can_speak = true;
+        self.can_hear = true;
+        // leaving clears everyone you heard, your test voice too
+        self.hearing_myself = false;
+        self.shared.set_loopback(false);
+        self.sync_ticker();
+        self.sync_mic_test();
+        self.trim_soon();
+    }
+
+    /// Why you can't join a room now, if you can't (the server would refuse).
+    fn refusal(&self, channel: &str) -> Option<String> {
+        match self.model.access(channel) {
+            model::Access::Closed(why) => Some(why.to_string()),
+            model::Access::Full => Some("This room is full.".to_string()),
+            model::Access::Open | model::Access::ListenOnly => None,
+        }
+    }
+
+    /// Trim once things have settled (pictures decoded, audio threads gone).
+    fn trim_soon(&self) {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tokio::task::spawn_blocking(memory::trim).await;
+        });
+    }
+
+    fn sync_ticker(&mut self) {
+        // a 10 Hz tick only while in a call or in settings (speaking ring,
+        // mic meter); nothing wakes the app when idle
+        let want = self.call.is_some() || self.page == "settings";
+        self.tick_on.store(want, Ordering::Relaxed);
+        if want && !self.ticking.swap(true, Ordering::Relaxed) {
+            let (tx, on, ticking) = (self.tx.clone(), self.tick_on.clone(), self.ticking.clone());
+            tokio::spawn(async move {
+                let mut t = tokio::time::interval(Duration::from_millis(100));
+                loop {
+                    t.tick().await;
+                    if !on.load(Ordering::Relaxed) || tx.send(Cmd::Tick).is_err() {
+                        ticking.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    fn node_url(&self, name: &str) -> Option<String> {
+        self.config.as_ref()?.nodes.iter().find(|n| n.name == name).map(|n| n.url.clone())
+    }
+
+    /// Join a channel: make a room first for "create a room" channels.
+    fn join(&mut self, channel: String, given: Option<(String, String)>) {
+        // the call opens the microphone itself
+        self.mic_test = None;
+        let Some(config) = self.config.clone() else {
+            self.show_error("Still connecting to Zrzur. Try again in a moment.");
+            return;
+        };
+        let maker = matches!(self.model.channels.get(&channel).map(|c| &c.kind), Some(ChannelKind::Voice { maker: true, .. }));
+        self.call_channel = Some(channel.clone());
+        self.call_state = "Connecting…".into();
+        // until the voice server says: what the room's permissions say
+        self.can_speak = self.model.access(&channel) != model::Access::ListenOnly;
+        self.can_hear = true;
+        self.leaving_on_purpose = false;
+        self.apply_processing();
+        self.sync_audio_flags();
+        let quality = self.quality(&channel);
+        let (tx, api, shared) = (self.tx.clone(), self.api.clone(), self.shared.clone());
+        let devices = Devices { input: self.settings.input.clone(), output: self.settings.output.clone() };
+        let volumes = self.settings.gains();
+        tokio::spawn(async move {
+            let result: anyhow::Result<(String, Call)> = async {
+                let mut channel = channel;
+                if maker && given.is_none() {
+                    let room = api.make_room(&channel).await?;
+                    channel = room["_id"].as_str().unwrap_or_default().to_string();
+                    let _ = tx.send(Cmd::Gateway(GatewayEvent::Event(serde_json::json!({
+                        "type": "ChannelCreate", "_id": channel, "channel_type": "TextChannel",
+                        "server": room["server"], "name": room["name"], "voice": room["voice"]
+                    }))));
+                }
+                let (url, token) = match given {
+                    Some(g) => g,
+                    None => {
+                        let node = config.nodes.first().ok_or_else(|| anyhow::anyhow!("Voice is not available right now."))?;
+                        api.join_call(&channel, &node.name).await?
+                    }
+                };
+                let (etx, mut erx) = mpsc::unbounded_channel();
+                let fwd = tx.clone();
+                tokio::spawn(async move {
+                    while let Some(e) = erx.recv().await {
+                        if fwd.send(Cmd::CallEvent(e)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let call = Call::connect(channel.clone(), &url, &token, shared, devices, volumes, quality, etx).await?;
+                Ok((channel, call))
+            }
+            .await;
+            match result {
+                Ok((ch, call)) => {
+                    let _ = tx.send(Cmd::Joined(ch, Ok(call)));
+                }
+                Err(e) => {
+                    let _ = tx.send(Cmd::Joined(String::new(), Err(e)));
+                }
+            }
+        });
+    }
+
+    /// The voice rate of the channel's server level, like the web app
+    fn quality(&self, channel: &str) -> voice::Quality {
+        let level = self.model.server_of(channel).map(|s| s.level).unwrap_or(0);
+        let voice = self
+            .voice_levels
+            .iter()
+            .find(|(l, _)| *l == level && level > 0)
+            .map(|(_, b)| *b)
+            .unwrap_or(64_000);
+        let music = self.settings.high_quality;
+        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice }, music }
+    }
+
+    /// Music mode turns every voice treatment off (they damage music).
+    fn apply_processing(&self) {
+        let s = &self.settings;
+        let hq = s.high_quality;
+        self.shared.set_processing(s.echo_cancellation && !hq, s.isolation >= 1 && !hq, s.auto_gain && !hq);
+        self.sync_audio_flags();
+    }
+
+    fn report_state(&self) {
+        let (Some(ch), true) = (self.call_channel.clone(), self.call.is_some()) else { return };
+        let (api, muted, deafened) = (self.api.clone(), self.muted || self.deafened, self.deafened);
+        tokio::spawn(async move {
+            // right after joining, the server may not have the call yet:
+            // try again for a few seconds before giving up
+            for wait in [0u64, 1, 2, 4] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                match api.voice_state(&ch, muted, deafened).await {
+                    Ok(()) => return,
+                    Err(e) => log::debug!("voice state: {e:#}"),
+                }
+            }
+            log::warn!("voice state: not saved");
+        });
+    }
+
+    fn apply_mute(&self) {
+        if let Some(call) = &self.call {
+            call.set_muted(self.muted || self.deafened);
+        }
+        self.sync_audio_flags();
+        self.report_state();
+    }
+
+    fn fetch_unknown_users(&mut self) {
+        for id in self.model.unknown_users() {
+            if !self.fetching.insert(id.clone()) {
+                continue;
+            }
+            let (tx, api) = (self.tx.clone(), self.api.clone());
+            tokio::spawn(async move {
+                if let Ok(v) = api.user(&id).await {
+                    let _ = tx.send(Cmd::User(v));
+                }
+            });
+        }
+    }
+
+    fn start_ptt(&mut self) {
+        if !self.settings.push_to_talk {
+            zrzur_hotkey::stop();
+            return;
+        }
+        let (tx, key, binding) = (self.tx.clone(), self.ptt_key.clone(), self.binding.clone());
+        let shared = self.shared.clone();
+        let result = zrzur_hotkey::listen(move |input, down| {
+            if binding.load(Ordering::Relaxed) {
+                if down {
+                    binding.store(false, Ordering::Relaxed);
+                    let _ = tx.send(Cmd::Bound(input));
+                }
+                return;
+            }
+            if *key.lock() == Some(input) {
+                // the audio thread reads this at once; the UI hears later
+                shared.ptt_open.store(down, Ordering::Relaxed);
+                let _ = tx.send(Cmd::PttHeld(down));
+            }
+        });
+        self.ptt_allowed = result.is_ok() && zrzur_hotkey::allowed();
+        if let Err(e) = result {
+            log::warn!("push to talk: {e}");
+        }
+    }
+
+    async fn handle(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::Login(email, password) => {
+                self.busy = true;
+                self.error.clear();
+                let (tx, api) = (self.tx.clone(), self.api.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::LoginDone(api.login(email.trim(), &password).await));
+                });
+            }
+            Cmd::Mfa(code, recovery) => {
+                let Some(ticket) = self.mfa_ticket.clone() else { return true };
+                self.busy = true;
+                self.error.clear();
+                let (tx, api) = (self.tx.clone(), self.api.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::LoginDone(api.login_mfa(&ticket, &code, recovery).await));
+                });
+            }
+            Cmd::LoginDone(result) => {
+                self.busy = false;
+                match result {
+                    Ok(LoginResult::Ok(s)) => {
+                        session::save(&s);
+                        self.mfa_ticket = None;
+                        self.start_session(s);
+                    }
+                    Ok(LoginResult::Mfa { ticket, methods }) => {
+                        self.mfa_ticket = Some(ticket);
+                        self.mfa_methods = methods;
+                        self.page = "mfa";
+                        let recovery_only = !self.mfa_methods.iter().any(|m| m == "Totp");
+                        let ui = self.ui.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui.upgrade() {
+                                ui.set_use_recovery(recovery_only);
+                            }
+                        });
+                    }
+                    Err(e) => self.error = format!("{e:#}"),
+                }
+            }
+            Cmd::ZrzurApp(installed) => {
+                self.zrzur_app = installed;
+                // nobody signed in and the Zrzur app is here: ask it once by
+                // itself, so signing in is one click on Allow
+                if installed && self.page == "login" && self.session.is_none() && !self.handoff_tried {
+                    let _ = self.tx.send(Cmd::ZrzurSignIn);
+                }
+            }
+            Cmd::ZrzurSignIn => {
+                self.handoff_tried = true;
+                self.error.clear();
+                self.handoff_number.fetch_add(1, Ordering::SeqCst);
+                self.handoff = None;
+                self.busy = true;
+                let (tx, api) = (self.tx.clone(), self.api.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::HandoffStarted(api.handoff_start().await));
+                });
+            }
+            Cmd::HandoffStarted(result) => {
+                self.busy = false;
+                match result {
+                    Ok(handoff) => {
+                        zrzur_app::open(&if self.zrzur_app {
+                            zrzur_app::app_link(&handoff.code)
+                        } else {
+                            zrzur_app::web_link(&handoff.code)
+                        });
+                        let number = self.handoff_number.fetch_add(1, Ordering::SeqCst) + 1;
+                        let current = self.handoff_number.clone();
+                        let (tx, api, h) = (self.tx.clone(), self.api.clone(), handoff.clone());
+                        tokio::spawn(async move {
+                            let until = tokio::time::Instant::now() + Duration::from_secs(h.expires_in + 5);
+                            let result = loop {
+                                tokio::time::sleep(Duration::from_millis(2500)).await;
+                                if current.load(Ordering::SeqCst) != number {
+                                    return;
+                                }
+                                if tokio::time::Instant::now() > until {
+                                    break Err(anyhow::anyhow!("NotFound"));
+                                }
+                                match api.handoff_claim(&h).await {
+                                    Ok(api::Claim::Waiting) => continue,
+                                    Ok(api::Claim::Done(s)) => break Ok(s),
+                                    // a dropped connection: keep asking
+                                    Err(e) if e.downcast_ref::<reqwest::Error>().is_some() => continue,
+                                    Err(e) => break Err(e),
+                                }
+                            };
+                            let _ = tx.send(Cmd::HandoffDone(number, result));
+                        });
+                        self.handoff = Some(handoff);
+                    }
+                    // a server without handoffs yet
+                    Err(e) if e.to_string().contains("404") || e.to_string() == "NotFound" => {
+                        self.error = "Continue with Zrzur isn't ready on the server yet. Sign in with email.".into()
+                    }
+                    Err(e) => self.error = format!("{e:#}"),
+                }
+            }
+            Cmd::HandoffDone(number, result) => {
+                if number != self.handoff_number.load(Ordering::SeqCst) {
+                    return true;
+                }
+                self.handoff = None;
+                match result {
+                    Ok(s) => {
+                        session::save(&s);
+                        self.mfa_ticket = None;
+                        self.start_session(s);
+                        // back in front, after Allow in the other app
+                        let ui = self.ui.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui.upgrade() {
+                                use slint::winit_030::WinitWindowAccessor;
+                                let _ = ui.show();
+                                ui.window().with_winit_window(|w| w.focus_window());
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        self.error = match e.to_string().as_str() {
+                            "NotFound" => "The request ran out. Try again.".into(),
+                            "Wrong email or password." => "This account can't sign in.".into(),
+                            _ => format!("{e:#}"),
+                        }
+                    }
+                }
+            }
+            Cmd::HandoffCancel => {
+                self.handoff_number.fetch_add(1, Ordering::SeqCst);
+                self.handoff = None;
+                self.busy = false;
+            }
+            Cmd::HandoffInBrowser => {
+                if let Some(h) = &self.handoff {
+                    zrzur_app::open(&zrzur_app::web_link(&h.code));
+                }
+            }
+            Cmd::BackToLogin => {
+                self.mfa_ticket = None;
+                self.page = "login";
+                self.error.clear();
+            }
+            Cmd::SignOut => self.sign_out(true).await,
+            Cmd::Config(c) => self.config = Some(c),
+            Cmd::VoiceLevels(l) => self.voice_levels = l,
+            Cmd::Gateway(GatewayEvent::Online) => self.online = true,
+            Cmd::Gateway(GatewayEvent::Offline) => self.online = false,
+            Cmd::Gateway(GatewayEvent::SignedOut) => {
+                self.sign_out(false).await;
+                self.error = "You were signed out. Please sign in again.".into();
+            }
+            Cmd::Gateway(GatewayEvent::Event(v)) => {
+                if v.get("type").and_then(|t| t.as_str()) == Some("Ready") {
+                    self.trim_soon();
+                }
+                let change = self.model.apply(&v, self.call_channel.as_deref());
+                match change {
+                    Change::None => return true,
+                    Change::Moved { node, to, token } => {
+                        if self.call.is_some() {
+                            if let Some(url) = self.node_url(&node) {
+                                self.leave_call().await;
+                                self.join(to, Some((url, token)));
+                            }
+                        }
+                    }
+                    // LiveKit tells us when we are really out (see CallEvent::Ended)
+                    Change::LeftCall { .. } | Change::Refresh => {}
+                }
+                self.fetch_unknown_users();
+            }
+            Cmd::User(v) => {
+                self.model.add_fetched_user(&v);
+            }
+            Cmd::Rejoin(ch) => {
+                // still waiting to go back in (not left or moved meanwhile)
+                if self.call.is_none() && self.call_channel.as_deref() == Some(ch.as_str()) {
+                    // not when the room was closed to you meanwhile (that is
+                    // often why the call ended)
+                    if let Some(why) = self.refusal(&ch) {
+                        self.leave_call().await;
+                        self.show_error(&why);
+                    } else {
+                        self.join(ch, None);
+                    }
+                }
+            }
+            Cmd::Join(ch) => {
+                if self.call_channel.as_deref() == Some(ch.as_str()) {
+                    return true;
+                }
+                // say why at once, and keep you where you are
+                if let Some(why) = self.refusal(&ch) {
+                    self.show_error(&why);
+                    self.render();
+                    return true;
+                }
+                self.leave_call().await;
+                self.join(ch, None);
+            }
+            Cmd::Joined(ch, result) => match result {
+                Ok(call) => {
+                    if self.call_channel.is_none() {
+                        // left while connecting
+                        call.leave().await;
+                    } else {
+                        self.call_channel = Some(ch);
+                        self.call = Some(call);
+                        self.call_state = "Connected".into();
+                        self.rejoins = 0;
+                        self.apply_mute();
+                        self.sync_ticker();
+                    }
+                }
+                Err(e) => {
+                    self.call_channel = None;
+                    self.call_state.clear();
+                    self.show_error(format!("Could not join: {e:#}"));
+                }
+            },
+            Cmd::Leave => self.leave_call().await,
+            Cmd::CallEvent(e) => match e {
+                CallEvent::Speakers(ids) => self.speakers = ids.into_iter().collect(),
+                CallEvent::Reconnecting => self.call_state = "Reconnecting…".into(),
+                CallEvent::Reconnected => self.call_state = "Connected".into(),
+                CallEvent::Rights { speak, hear } => {
+                    if self.call.is_some() || self.call_channel.is_some() {
+                        if !speak && self.can_speak {
+                            self.show_error("You can only listen in this room.");
+                        } else if speak && !self.can_speak {
+                            self.show_error("You can speak now.");
+                        }
+                    }
+                    self.can_speak = speak;
+                    self.can_hear = hear;
+                    self.sync_audio_flags();
+                }
+                CallEvent::Ended(reason) => {
+                    let on_purpose = self.leaving_on_purpose;
+                    let channel = self.call_channel.clone();
+                    if let Some(call) = self.call.take() {
+                        call.leave().await;
+                    }
+                    self.call_channel = None;
+                    self.call_state.clear();
+                    self.speakers.clear();
+                    // the network dropped (not: another device, removed,
+                    // room gone): go back in by ourselves, a few times
+                    let final_reason = ["Duplicate", "ParticipantRemoved", "RoomDeleted", "ClientInitiated"]
+                        .iter()
+                        .any(|r| reason.contains(r));
+                    if !on_purpose && !final_reason && self.rejoins < 5 {
+                        if let Some(ch) = channel {
+                            self.rejoins += 1;
+                            log::warn!("call ended ({reason}); joining again, try {}", self.rejoins);
+                            self.call_channel = Some(ch.clone());
+                            self.call_state = "Reconnecting…".into();
+                            let tx = self.tx.clone();
+                            let wait = Duration::from_secs(self.rejoins as u64);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(wait).await;
+                                let _ = tx.send(Cmd::Rejoin(ch));
+                            });
+                            self.render();
+                            return true;
+                        }
+                    }
+                    if !on_purpose {
+                        self.show_error(if reason.contains("Duplicate") {
+                            "You joined this call on another device.".to_string()
+                        } else {
+                            "You left the call (connection ended).".to_string()
+                        });
+                    }
+                }
+            },
+            Cmd::ToggleMute if self.call_channel.is_some() && !self.can_speak => {
+                self.show_error("You can't speak in this room. Its permissions or a moderator decide that.");
+            }
+            Cmd::ToggleMute => {
+                if self.deafened {
+                    self.deafened = false;
+                    self.muted = false;
+                } else {
+                    self.muted = !self.muted;
+                }
+                self.apply_mute();
+            }
+            Cmd::ToggleDeafen => {
+                self.deafened = !self.deafened;
+                self.apply_mute();
+            }
+            Cmd::ToggleServer(id) => {
+                if let Some(i) = self.settings.collapsed.iter().position(|x| *x == id) {
+                    self.settings.collapsed.remove(i);
+                } else {
+                    self.settings.collapsed.push(id);
+                }
+                self.settings.save();
+            }
+            Cmd::Level(name, v) => {
+                let v = if (v - 1.0).abs() < 0.03 { 1.0 } else { v.clamp(0.0, 2.0) };
+                match name.as_str() {
+                    "mic-volume" => self.settings.mic_volume = v,
+                    "speaker-volume" => self.settings.speaker_volume = v,
+                    _ => {}
+                }
+                self.sync_audio_flags();
+                self.settings.save();
+            }
+            Cmd::Silence(id, on) => {
+                if on {
+                    self.settings.silenced.insert(id.clone());
+                } else {
+                    self.settings.silenced.remove(&id);
+                }
+                self.shared.set_gain(&id, self.settings.gain(&id));
+                self.settings.save();
+            }
+            Cmd::Volume(id, v) => {
+                // moving the slider of someone you muted brings them back
+                self.settings.silenced.remove(&id);
+                self.shared.set_gain(&id, v);
+                if (v - 1.0).abs() < 0.001 {
+                    self.settings.volumes.remove(&id);
+                } else {
+                    self.settings.volumes.insert(id, v);
+                }
+                self.settings.save();
+            }
+            Cmd::OpenSettings => {
+                self.page = "settings";
+                self.inputs = audio::input_names();
+                self.outputs = audio::output_names();
+                if self.settings.push_to_talk {
+                    self.start_ptt();
+                }
+                self.sync_ticker();
+                self.sync_mic_test();
+            }
+            Cmd::CloseSettings => {
+                self.page = "main";
+                // the voice test ends with the settings
+                self.hearing_myself = false;
+                self.shared.set_loopback(false);
+                self.binding.store(false, Ordering::Relaxed);
+                self.sync_ticker();
+                self.sync_mic_test();
+            }
+            Cmd::PickInput(i) => {
+                self.settings.input = if i == 0 { String::new() } else { self.inputs.get(i - 1).cloned().unwrap_or_default() };
+                self.settings.save();
+                self.restart_audio();
+                self.sync_mic_test();
+            }
+            Cmd::PickOutput(i) => {
+                self.settings.output = if i == 0 { String::new() } else { self.outputs.get(i - 1).cloned().unwrap_or_default() };
+                self.settings.save();
+                self.restart_audio();
+                self.sync_mic_test();
+            }
+            Cmd::Option(name, on) => {
+                match name.as_str() {
+                    "echo" => self.settings.echo_cancellation = on,
+                    "agc" => self.settings.auto_gain = on,
+                    "high-quality" => self.settings.high_quality = on,
+                    "start-minimised" => self.settings.start_minimised = on,
+                    "open-at-login" => match autostart::set(on) {
+                        Ok(()) => self.settings.open_at_login = on,
+                        Err(e) => {
+                            log::warn!("login item: {e:#}");
+                            self.show_error("Could not change opening with the computer.");
+                        }
+                    },
+                    "ptt" => {
+                        self.settings.push_to_talk = on;
+                        self.ptt_held = false;
+                        self.start_ptt();
+                    }
+                    _ => {}
+                }
+                self.settings.save();
+                self.sync_audio_flags();
+                if matches!(name.as_str(), "echo" | "agc" | "high-quality") {
+                    self.apply_processing();
+                }
+                // the bitrate is set when publishing: rejoin to change it
+                if name == "high-quality" {
+                    self.restart_audio();
+                }
+            }
+            Cmd::Isolation(level) => {
+                self.settings.isolation = level.clamp(0, 2) as u8;
+                self.settings.save();
+                self.apply_processing();
+            }
+            Cmd::OpenLink(path) => open_link(&path),
+            Cmd::Trim => self.trim_soon(),
+            Cmd::HearMyself(on) => {
+                self.hearing_myself = on;
+                self.shared.set_loopback(on);
+            }
+            Cmd::TestSound => self.shared.play_test_sound(),
+            Cmd::BindPtt => {
+                self.start_ptt();
+                if self.ptt_allowed {
+                    let now = !self.binding.load(Ordering::Relaxed);
+                    self.binding.store(now, Ordering::Relaxed);
+                }
+            }
+            Cmd::Bound(input) => {
+                if input != Input::Key(53) && input != Input::Key(0x1B) {
+                    self.settings.ptt_key = input.to_code();
+                    *self.ptt_key.lock() = Some(input);
+                    self.settings.save();
+                }
+            }
+            Cmd::PttHeld(down) => {
+                self.ptt_held = down;
+                self.sync_audio_flags();
+            }
+            Cmd::Tick => {
+                // redraw only when the local speaking ring changes (or the
+                // settings mic meter is showing)
+                let now = self.shared.speaking.load(Ordering::Relaxed);
+                if self.page == "settings" {
+                    log::trace!("mic level {:.4} (test open: {})", self.shared.level(), self.mic_test.is_some());
+                }
+                if now == self.last_local_speaking && self.page != "settings" {
+                    return true;
+                }
+                self.last_local_speaking = now;
+            }
+            Cmd::ClearError(id) => {
+                if id == self.error_id && self.page != "login" && self.page != "mfa" {
+                    self.error.clear();
+                }
+            }
+            Cmd::Quit => {
+                self.leave_call().await;
+                return false;
+            }
+        }
+        self.render();
+        true
+    }
+
+    fn restart_audio(&mut self) {
+        // simplest correct way: rejoin the same channel with the new devices
+        if let Some(ch) = self.call_channel.clone() {
+            if self.call.is_some() {
+                let tx = self.tx.clone();
+                let _ = tx.send(Cmd::Leave);
+                let _ = tx.send(Cmd::Join(ch));
+            }
+        }
+    }
+}
+
+/// Replace a model's rows in place, so rows that did not change keep their
+/// items (and their open/closed state).
+fn sync_model<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: Vec<T>) {
+    if let Some(vec) = model.as_any().downcast_ref::<VecModel<T>>() {
+        if vec.row_count() == rows.len() {
+            for (i, r) in rows.into_iter().enumerate() {
+                if vec.row_data(i).as_ref() != Some(&r) {
+                    vec.set_row_data(i, r);
+                }
+            }
+        } else {
+            vec.set_vec(rows);
+        }
+    }
+}
+
+fn apply(ui: &AppWindow, v: View) {
+    if ui.get_page() != v.page {
+        ui.set_page(v.page.into());
+    }
+    ui.set_busy(v.busy);
+    ui.set_error(v.error.into());
+    ui.set_online(v.online);
+    ui.set_me_initial(initial(&v.me_name));
+    ui.set_me_color(v.me_color);
+    ui.set_me_pic(v.me_pic);
+    ui.set_me_speaking(v.me_speaking);
+    ui.set_me_name(v.me_name.into());
+    ui.set_mfa_hint(v.mfa_hint.into());
+    ui.set_zrzur_app(v.zrzur_app);
+    ui.set_waiting_zrzur(v.waiting_zrzur);
+    if let Some(r) = v.use_recovery {
+        ui.set_use_recovery(r);
+    }
+    ui.set_in_call(v.in_call);
+    ui.set_call_name(v.call_name.into());
+    ui.set_call_place(v.call_place.into());
+    ui.set_call_state(v.call_state.into());
+    sync_model(&ui.get_people(), v.people);
+    sync_model(&ui.get_rows(), v.rows);
+    ui.set_muted(v.muted);
+    ui.set_deafened(v.deafened);
+    ui.set_ptt(v.ptt);
+    ui.set_ptt_label(v.ptt_label.into());
+    ui.set_ptt_held(v.ptt_held);
+    ui.set_can_speak(v.can_speak);
+    ui.set_can_hear(v.can_hear);
+    if v.page == "settings" {
+        sync_model(&ui.get_inputs(), v.inputs);
+        sync_model(&ui.get_outputs(), v.outputs);
+        ui.set_input_index(v.input_index);
+        ui.set_output_index(v.output_index);
+        ui.set_mic_level(v.mic_level);
+        ui.set_voice_passing(v.voice_passing);
+    }
+    {
+        ui.set_hearing_myself(v.hearing_myself);
+    }
+    ui.set_echo(v.settings.echo_cancellation);
+    ui.set_isolation(v.settings.isolation as i32);
+    ui.set_agc(v.settings.auto_gain);
+    ui.set_high_quality(v.settings.high_quality);
+    ui.set_ptt_mode(v.settings.push_to_talk);
+    ui.set_start_minimised(v.settings.start_minimised);
+    ui.set_open_at_login(v.settings.open_at_login);
+    ui.set_mic_volume(v.settings.mic_volume);
+    ui.set_speaker_volume(v.settings.speaker_volume);
+    ui.set_binding(v.binding);
+    ui.set_ptt_allowed(v.ptt_allowed);
+    TRAY.with(|t| {
+        if let Some(t) = t.borrow().as_ref() {
+            t.update(v.in_call, v.muted || v.deafened, v.deafened);
+        }
+    });
+}
+
+thread_local! {
+    static TRAY: std::cell::RefCell<Option<tray::Tray>> = const { std::cell::RefCell::new(None) };
+}
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,zrzur_voice=info")).init();
+    // two TLS backends get linked in by the libraries; use one
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // The software renderer: no GPU context, the least memory for a small
+    // window. ZRZUR_RENDERER=femtovg switches to OpenGL.
+    let renderer = std::env::var("ZRZUR_RENDERER").unwrap_or_else(|_| "software".into());
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name(renderer)
+        .with_winit_window_attributes_hook(|attrs| {
+            use slint::winit_030::winit::window::Theme;
+            // dark window frame everywhere, like the rest of the app
+            let attrs = attrs.with_theme(Some(Theme::Dark));
+            // macOS: no light title bar; the window's buttons sit on our own
+            // dark top strip, next to the logo
+            #[cfg(target_os = "macos")]
+            let attrs = {
+                use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
+                attrs
+                    .with_titlebar_transparent(true)
+                    .with_title_hidden(true)
+                    .with_fullsize_content_view(true)
+                    // ZRZUR_WINDOWS_LOOK=1: see the Windows title bar on a Mac
+                    .with_titlebar_buttons_hidden(windows_look())
+            };
+            // Windows: no light system frame; our dark top strip carries
+            // minimize and close on the right, with Windows 11 round corners
+            #[cfg(target_os = "windows")]
+            let attrs = {
+                use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+                attrs
+                    .with_decorations(false)
+                    .with_undecorated_shadow(true)
+                    .with_corner_preference(CornerPreference::Round)
+            };
+            attrs
+        })
+        .select()?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("zrzur-voice")
+        .enable_all()
+        .build()?;
+
+    let ui = AppWindow::new()?;
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_people(ModelRc::new(VecModel::<Person>::default()));
+    ui.set_rows(ModelRc::new(VecModel::<Row>::default()));
+    ui.set_inputs(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.set_outputs(ModelRc::new(VecModel::<SharedString>::default()));
+    PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
+    ui.set_mac(cfg!(target_os = "macos") && !windows_look());
+    {
+        let weak = ui.as_weak();
+        let w = weak.clone();
+        ui.on_minimize_window(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.window().set_minimized(true);
+            }
+        });
+        let w = weak.clone();
+        ui.on_close_window(move || {
+            // to the tray, as closing does everywhere, and free what
+            // drawing the window used
+            if TRAY.with(|t| t.borrow().is_none()) {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            if let Some(ui) = w.upgrade() {
+                let _ = ui.hide();
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    memory::trim();
+                });
+            }
+        });
+        ui.on_drag_window(move || {
+            use slint::winit_030::WinitWindowAccessor;
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_window();
+                });
+            }
+        });
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+    let settings = Settings::load();
+    // The saved session is read after the window is up:
+    // macOS may ask the user's OK first, and the window must not wait on it.
+    let start_hidden = settings.start_minimised || std::env::args().any(|a| a == "--hidden");
+
+    {
+        let t = tx.clone();
+        ui.on_login(move |e, p| drop(t.send(Cmd::Login(e.into(), p.into()))));
+        let t = tx.clone();
+        ui.on_mfa(move |c, r| drop(t.send(Cmd::Mfa(c.into(), r))));
+        let t = tx.clone();
+        ui.on_back_to_login(move || drop(t.send(Cmd::BackToLogin)));
+        let t = tx.clone();
+        ui.on_join(move |id| drop(t.send(Cmd::Join(id.into()))));
+        let t = tx.clone();
+        ui.on_toggle_server(move |id| drop(t.send(Cmd::ToggleServer(id.into()))));
+        let t = tx.clone();
+        ui.on_leave(move || drop(t.send(Cmd::Leave)));
+        let t = tx.clone();
+        ui.on_toggle_mute(move || drop(t.send(Cmd::ToggleMute)));
+        let t = tx.clone();
+        ui.on_toggle_deafen(move || drop(t.send(Cmd::ToggleDeafen)));
+        let t = tx.clone();
+        ui.on_volume(move |id, v| drop(t.send(Cmd::Volume(id.into(), v))));
+        let t = tx.clone();
+        ui.on_zrzur_sign_in(move || drop(t.send(Cmd::ZrzurSignIn)));
+        let t = tx.clone();
+        ui.on_handoff_cancel(move || drop(t.send(Cmd::HandoffCancel)));
+        let t = tx.clone();
+        ui.on_handoff_in_browser(move || drop(t.send(Cmd::HandoffInBrowser)));
+        let t = tx.clone();
+        ui.on_silence(move |id, on| drop(t.send(Cmd::Silence(id.into(), on))));
+        let t = tx.clone();
+        ui.on_open_settings(move || drop(t.send(Cmd::OpenSettings)));
+        let t = tx.clone();
+        ui.on_close_settings(move || drop(t.send(Cmd::CloseSettings)));
+        let t = tx.clone();
+        ui.on_pick_input(move |i| drop(t.send(Cmd::PickInput(i.max(0) as usize))));
+        let t = tx.clone();
+        ui.on_pick_output(move |i| drop(t.send(Cmd::PickOutput(i.max(0) as usize))));
+        let t = tx.clone();
+        ui.on_option(move |n, v| drop(t.send(Cmd::Option(n.into(), v))));
+    }
+    {
+        let t = tx.clone();
+        ui.on_isolation_picked(move |l| drop(t.send(Cmd::Isolation(l))));
+        let t = tx.clone();
+        ui.on_hear_myself(move |on| drop(t.send(Cmd::HearMyself(on))));
+        let t = tx.clone();
+        ui.on_test_sound(move || drop(t.send(Cmd::TestSound)));
+    }
+    {
+        let t = tx.clone();
+        ui.on_open_link(move |p| drop(t.send(Cmd::OpenLink(p.into()))));
+        let t = tx.clone();
+        ui.on_level(move |n, v| drop(t.send(Cmd::Level(n.into(), v))));
+        let t = tx.clone();
+        ui.on_bind_ptt(move || drop(t.send(Cmd::BindPtt)));
+        let t = tx.clone();
+        ui.on_sign_out(move || drop(t.send(Cmd::SignOut)));
+    }
+
+    // the tray, once the event loop runs
+    {
+        let t = tx.clone();
+        let ui_weak = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1), move || {
+            let ui_weak = ui_weak.clone();
+            let tray = tray::Tray::new(move |action| {
+                let t = t.clone();
+                let ui_weak = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || match action {
+                    tray::Action::Show => {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            let _ = ui.show();
+                        }
+                    }
+                    tray::Action::Mute => drop(t.send(Cmd::ToggleMute)),
+                    tray::Action::Deafen => drop(t.send(Cmd::ToggleDeafen)),
+                    tray::Action::Leave => drop(t.send(Cmd::Leave)),
+                    tray::Action::Quit => drop(t.send(Cmd::Quit)),
+                });
+            });
+            TRAY.with(|cell| *cell.borrow_mut() = tray);
+        });
+    }
+    {
+        // brought back from the tray (Dock, app switcher): show the window.
+        // Not in the first seconds, so a hidden start at login stays hidden.
+        let ui_weak = ui.as_weak();
+        let started = std::time::Instant::now();
+        slint::Timer::single_shot(Duration::from_millis(1), move || {
+            let ui_weak = ui_weak.clone();
+            reopen::on_activate(move || {
+                if started.elapsed() < Duration::from_secs(3) {
+                    return;
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    if !ui.window().is_visible() {
+                        let _ = ui.show();
+                    }
+                }
+            });
+        });
+    }
+
+    let key = Input::from_code(&settings.ptt_key);
+    let mut controller = Controller {
+        tx: tx.clone(),
+        ui: ui.as_weak(),
+        api: Api::new(),
+        session: None,
+        config: None,
+        model: Model::default(),
+        settings,
+        shared: audio::Shared::new(),
+        gateway: None,
+        online: false,
+        page: "loading",
+        busy: false,
+        error: String::new(),
+        error_id: 0,
+        mfa_ticket: None,
+        mfa_methods: Vec::new(),
+        call: None,
+        call_channel: None,
+        call_state: String::new(),
+        leaving_on_purpose: false,
+        speakers: HashSet::new(),
+        muted: false,
+        deafened: false,
+        ptt_held: false,
+        can_speak: true,
+        can_hear: true,
+        ptt_allowed: true,
+        binding: Arc::new(AtomicBool::new(false)),
+        ptt_key: Arc::new(parking_lot::Mutex::new(key)),
+        fetching: HashSet::new(),
+        voice_levels: Vec::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        last_local_speaking: false,
+        tick_on: Arc::new(AtomicBool::new(false)),
+        ticking: Arc::new(AtomicBool::new(false)),
+        pics: Default::default(),
+        rejoins: 0,
+        hearing_myself: false,
+        mic_test: None,
+        zrzur_app: false,
+        handoff: None,
+        handoff_number: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        handoff_tried: false,
+    };
+
+    runtime.spawn(async move {
+        controller.render();
+        let demo = std::env::var("ZRZUR_DEMO").ok();
+        let saved = if demo.is_some() { None } else { tokio::task::spawn_blocking(session::load).await.ok().flatten() };
+        if let Some(kind) = demo {
+            // sample data for looking at the design without an account
+            controller.model = model::demo();
+            controller.online = true;
+            controller.page = match kind.as_str() {
+                "login" | "handoff" => "login",
+                "mfa" => "mfa",
+                "loading" => "loading",
+                "settings" => "settings",
+                _ => "main",
+            };
+            if kind == "handoff" {
+                controller.zrzur_app = true;
+                controller.handoff = Some(api::Handoff { code: String::new(), secret: String::new(), expires_in: 300 });
+            }
+            if kind == "settings" {
+                controller.inputs = audio::input_names();
+                controller.outputs = audio::output_names();
+            }
+            if kind == "call" || kind == "ptt" {
+                controller.call_channel = Some("v1".into());
+                controller.call_state = "Connected".into();
+                controller.speakers = ["u2".to_string()].into_iter().collect();
+                controller.settings.push_to_talk = kind == "ptt";
+                controller.settings.ptt_key = "mouse:3".into();
+            }
+        } else { match saved {
+            Some(s) => controller.start_session(s),
+            None => {
+                controller.page = "login";
+                let tx = controller.tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(Cmd::ZrzurApp(zrzur_app::installed()));
+                });
+                // nobody signed in: a hidden start would leave nothing to see
+                if start_hidden {
+                    let ui = controller.ui.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui.upgrade() {
+                            let _ = ui.show();
+                        }
+                    });
+                }
+            }
+        }
+        }
+        if controller.settings.push_to_talk {
+            controller.start_ptt();
+        }
+        controller.sync_audio_flags();
+        controller.render();
+        while let Some(cmd) = rx.recv().await {
+            if !controller.handle(cmd).await {
+                break;
+            }
+        }
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    });
+
+    {
+        // closing the window hides it (the app stays in the tray): free
+        // what drawing it used while you play
+        let t = tx.clone();
+        ui.window().on_close_requested(move || {
+            // no tray to come back from (Linux for now): closing quits
+            if TRAY.with(|t| t.borrow().is_none()) {
+                let _ = slint::quit_event_loop();
+            }
+            let _ = t.send(Cmd::Trim);
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    if !start_hidden {
+        ui.show()?;
+    }
+    // closing the window hides it; the app keeps running in the tray
+    slint::run_event_loop_until_quit()?;
+    drop(ui);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    Ok(())
+}
+
+/// Open a page of the Zrzur website (only paths on app.zrzur.com, so the
+/// window can never be made to open anything else).
+fn open_link(path: &str) {
+    if !path.starts_with('/') || path.contains("..") {
+        return;
+    }
+    let url = format!("https://app.zrzur.com{path}");
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(&url).spawn();
+    #[cfg(target_os = "windows")]
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).creation_flags(0x0800_0000).spawn()
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let r = std::process::Command::new("xdg-open").arg(&url).spawn();
+    if let Err(e) = r {
+        log::warn!("open {url}: {e}");
+    }
+}
+
+/// Show the Windows title bar (minimize and close on the right) on a Mac,
+/// to check the design: `ZRZUR_WINDOWS_LOOK=1`.
+fn windows_look() -> bool {
+    cfg!(target_os = "windows") || std::env::var("ZRZUR_WINDOWS_LOOK").is_ok_and(|v| v == "1")
+}

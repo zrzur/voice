@@ -1,0 +1,29 @@
+Zrzur Voice — voice rooms only, light enough to run while you play
+
+Copyright (C) 2026 Zrzur contributors
+
+Written for Zrzur. Not based on any Stoat/Revolt client.
+
+License: GNU Affero General Public License, version 3 only (AGPL-3.0-only); see LICENSE.
+
+"Zrzur", "زرزور" and the Zrzur logo are trademarks of the Zrzur project
+and are not covered by the source code license.
+
+Main libraries (each keeps its own license; `cargo about` or
+`cargo license` lists every crate):
+
+- Slint (https://slint.dev), the user interface toolkit, used under the
+  GNU General Public License version 3 (combined with this AGPL-3.0 work
+  as both licenses allow, section 13).
+- LiveKit Rust SDK and its WebRTC build, Apache License 2.0.
+- nnnoiseless (a Rust port of RNNoise), BSD 3-Clause License; RNNoise
+  © Jean-Marc Valin, Xiph.Org Foundation.
+- cpal, tokio, reqwest, rustls, tray-icon, keyring and the other crates in
+  Cargo.lock, under MIT, Apache-2.0, BSD or ISC licenses.
+
+Bundled assets:
+
+- Hugeicons icon shapes (ui/app.slint), MIT License, © Hugeicons.
+- The game controller icon is drawn after Lucide "gamepad-2", ISC License,
+  © Lucide Contributors.
+- The Zrzur logo (assets/) is the project's own artwork.

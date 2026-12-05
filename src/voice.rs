@@ -1,0 +1,261 @@
+//! One voice call: the LiveKit room, the microphone track, and the people
+//! we hear. Only microphone tracks are subscribed: cameras and shared
+//! screens in the same room are never downloaded.
+
+use crate::audio::{self, Shared, FRAME, RATE};
+use futures_util::StreamExt;
+use livekit::options::{AudioEncoding, TrackPublishOptions};
+use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+#[derive(Debug)]
+pub enum CallEvent {
+    /// Ids of the people speaking now (from the voice server)
+    Speakers(Vec<String>),
+    Reconnecting,
+    Reconnected,
+    Ended(String),
+    /// What the voice server lets you do here: speak (Speak permission, no
+    /// server mute, a speaker on a stage) and hear (Listen, no server deafen)
+    Rights { speak: bool, hear: bool },
+}
+
+/// May our microphone be heard? From the voice token / live permission.
+fn may_speak(p: &Option<livekit_protocol::ParticipantPermission>) -> bool {
+    let mic = livekit_protocol::TrackSource::Microphone as i32;
+    match p {
+        None => true,
+        Some(p) => p.can_publish && (p.can_publish_sources.is_empty() || p.can_publish_sources.contains(&mic)),
+    }
+}
+
+fn may_hear(p: &Option<livekit_protocol::ParticipantPermission>) -> bool {
+    p.as_ref().map(|p| p.can_subscribe).unwrap_or(true)
+}
+
+fn mic_published(room: &Room) -> Option<TrackSid> {
+    room.local_participant()
+        .track_publications()
+        .into_values()
+        .find(|p| p.source() == TrackSource::Microphone)
+        .map(|p| p.sid())
+}
+
+/// Put the microphone in the call, or take it out, as the server allows.
+async fn follow_rights(room: &Room, mic: &LocalAudioTrack, quality: Quality, speak: bool) {
+    let published = mic_published(room);
+    if speak && published.is_none() {
+        if let Err(e) = room.local_participant().publish_track(LocalTrack::Audio(mic.clone()), publish_options(quality)).await {
+            log::warn!("microphone not allowed in this call: {e}");
+        }
+    } else if !speak {
+        if let Some(sid) = published {
+            let _ = room.local_participant().unpublish_track(&sid).await;
+        }
+    }
+}
+
+pub struct Call {
+    #[allow(dead_code)]
+    pub channel: String,
+    room: Arc<Room>,
+    mic: LocalAudioTrack,
+    _engine: audio::Engine,
+    tasks: Vec<JoinHandle<()>>,
+    shared: Arc<Shared>,
+}
+
+pub struct Devices {
+    pub input: String,
+    pub output: String,
+}
+
+/// Opus quality of what we send. Voice: the server's rate (64 kbps, more on
+/// supercharged servers) with DTX, so silence sends almost nothing. Music:
+/// at least 128 kbps and no DTX (it cuts quiet passages). RED always: a
+/// lost packet is covered by the next one.
+#[derive(Clone, Copy, Debug)]
+pub struct Quality {
+    pub bitrate: u64,
+    pub music: bool,
+}
+
+fn publish_options(q: Quality) -> TrackPublishOptions {
+    TrackPublishOptions {
+        source: TrackSource::Microphone,
+        dtx: !q.music,
+        red: true,
+        audio_encoding: Some(AudioEncoding { max_bitrate: q.bitrate }),
+        ..Default::default()
+    }
+}
+
+fn subscribe_if_voice(publication: &RemoteTrackPublication) {
+    if publication.kind() == TrackKind::Audio && publication.source() == TrackSource::Microphone {
+        publication.set_subscribed(true);
+    }
+}
+
+impl Call {
+    pub async fn connect(
+        channel: String,
+        url: &str,
+        token: &str,
+        shared: Arc<Shared>,
+        devices: Devices,
+        volumes: HashMap<String, f32>,
+        quality: Quality,
+        events: mpsc::UnboundedSender<CallEvent>,
+    ) -> anyhow::Result<Self> {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 100);
+        let mic = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source.clone()));
+
+        let mut options = RoomOptions::default();
+        options.auto_subscribe = false;
+        options.adaptive_stream = false;
+        options.dynacast = false;
+        // two connections (send / receive), as the web app: on one shared
+        // connection, other people's stereo Opus clashes with ours
+        options.single_peer_connection = false;
+
+        // join first, then add the microphone only if this room lets you
+        // speak: in a listen-only room (no Speak, server mute, the audience
+        // of a stage) the call still works and you hear everyone
+        let (room, mut room_events) = Room::connect(url, token, options).await?;
+        let room = Arc::new(room);
+        let rights = room.local_participant().permission();
+        let (speak, hear) = (may_speak(&rights), may_hear(&rights));
+        follow_rights(&room, &mic, quality, speak).await;
+        let speak = speak && mic_published(&room).is_some();
+        let _ = events.send(CallEvent::Rights { speak, hear });
+
+        // microphone frames -> the call
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<i16>>(32);
+        let feeder = tokio::spawn(async move {
+            while let Some(samples) = frame_rx.recv().await {
+                let frame = AudioFrame {
+                    data: samples.into(),
+                    sample_rate: RATE,
+                    num_channels: 1,
+                    samples_per_channel: FRAME as u32,
+                };
+                if let Err(e) = source.capture_frame(&frame).await {
+                    log::debug!("capture: {e}");
+                }
+            }
+        });
+
+        let engine = audio::start(shared.clone(), devices.input, devices.output, frame_tx);
+
+        // people already in the room
+        for (_, p) in room.remote_participants() {
+            for (_, publication) in p.track_publications() {
+                subscribe_if_voice(&publication);
+            }
+        }
+
+        let watcher = {
+            let shared = shared.clone();
+            let (room, mic) = (room.clone(), mic.clone());
+            tokio::spawn(async move {
+                let mut readers: HashMap<String, JoinHandle<()>> = HashMap::new();
+                while let Some(event) = room_events.recv().await {
+                    match event {
+                        RoomEvent::Connected { participants_with_tracks } => {
+                            for (_, pubs) in participants_with_tracks {
+                                pubs.iter().for_each(subscribe_if_voice);
+                            }
+                        }
+                        RoomEvent::TrackPublished { publication, .. } => subscribe_if_voice(&publication),
+                        RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), participant, publication } => {
+                            if publication.source() != TrackSource::Microphone {
+                                continue;
+                            }
+                            let id = participant.identity().as_str().to_string();
+                            shared.add_peer(&id, volumes.get(&id).copied().unwrap_or(1.0));
+                            let s = shared.clone();
+                            let who = id.clone();
+                            let reader = tokio::spawn(async move {
+                                let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, 1);
+                                while let Some(frame) = stream.next().await {
+                                    s.push_peer(&who, &frame.data);
+                                }
+                            });
+                            if let Some(old) = readers.insert(id, reader) {
+                                old.abort();
+                            }
+                        }
+                        RoomEvent::TrackUnsubscribed { participant, publication, .. } => {
+                            if publication.source() == TrackSource::Microphone {
+                                let id = participant.identity().as_str().to_string();
+                                if let Some(r) = readers.remove(&id) {
+                                    r.abort();
+                                }
+                                shared.remove_peer(&id);
+                            }
+                        }
+                        RoomEvent::ParticipantDisconnected(participant) => {
+                            let id = participant.identity().as_str().to_string();
+                            if let Some(r) = readers.remove(&id) {
+                                r.abort();
+                            }
+                            shared.remove_peer(&id);
+                        }
+                        RoomEvent::ActiveSpeakersChanged { speakers } => {
+                            let ids = speakers.iter().map(|p| p.identity().as_str().to_string()).collect();
+                            let _ = events.send(CallEvent::Speakers(ids));
+                        }
+                        // a moderator changed what you may do (server mute,
+                        // a role, made you a stage speaker): follow it live
+                        RoomEvent::ParticipantPermissionChanged { participant: Participant::Local(_), permission } => {
+                            let speak = may_speak(&permission);
+                            follow_rights(&room, &mic, quality, speak).await;
+                            let speak = speak && mic_published(&room).is_some();
+                            let _ = events.send(CallEvent::Rights { speak, hear: may_hear(&permission) });
+                        }
+                        RoomEvent::Reconnecting => {
+                            let _ = events.send(CallEvent::Reconnecting);
+                        }
+                        RoomEvent::Reconnected => {
+                            let _ = events.send(CallEvent::Reconnected);
+                        }
+                        RoomEvent::Disconnected { reason } => {
+                            let _ = events.send(CallEvent::Ended(format!("{reason:?}")));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                for (_, r) in readers {
+                    r.abort();
+                }
+            })
+        };
+
+        Ok(Self { channel, room, mic, _engine: engine, tasks: vec![feeder, watcher], shared })
+    }
+
+    /// Mute shows as muted to everyone (the track stops sending).
+    pub fn set_muted(&self, muted: bool) {
+        if muted {
+            self.mic.mute();
+        } else {
+            self.mic.unmute();
+        }
+    }
+
+    pub async fn leave(self) {
+        let _ = self.room.close().await;
+        for t in &self.tasks {
+            t.abort();
+        }
+        self.shared.clear_peers();
+    }
+}
