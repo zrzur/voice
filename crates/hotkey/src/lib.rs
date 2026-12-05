@@ -50,6 +50,7 @@ type Handler = Box<dyn Fn(Input, bool) + Send + Sync>;
 static HANDLER: Mutex<Option<Handler>> = Mutex::new(None);
 static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn emit(input: Input, down: bool) {
     if let Ok(h) = HANDLER.lock() {
         if let Some(h) = h.as_ref() {

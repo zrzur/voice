@@ -59,6 +59,11 @@ jobs:
             libwayland-dev libfontconfig1-dev libfreetype6-dev libglib2.0-dev \
             libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
             libva-dev libdrm-dev libgbm-dev libdbus-1-dev libssl-dev
+          # LiveKit's WebRTC for Linux needs clang 21 or later (Ubuntu has 14)
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
