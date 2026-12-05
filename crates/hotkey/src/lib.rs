@@ -284,8 +284,8 @@ mod platform {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
-        WH_MOUSE_LL,
+        CallNextHookEx, GetMessageW, SetTimer, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
+        WH_MOUSE_LL, WM_TIMER,
     };
 
     const WM_KEYDOWN: usize = 0x0100;
@@ -298,6 +298,57 @@ mod platform {
     const WM_XBUTTONUP: usize = 0x020C;
 
     static DOWN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
+    /// Mouse buttons held (2 middle, 3/4 side), for the stuck-key check
+    static MOUSE_DOWN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
+
+    /// Windows does not always deliver the release: the screen locked, a
+    /// sign-in or admin prompt, a game running as administrator took the
+    /// focus. Every 100 ms, what we think is held is checked against the
+    /// real key state, and a missed release is reported (so push to talk
+    /// never stays open on its own).
+    unsafe fn release_missed() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let held = |vk: u32| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+        let mut up = Vec::new();
+        if let Ok(mut set) = DOWN.lock() {
+            if let Some(set) = set.as_mut() {
+                set.retain(|vk| {
+                    let still = held(*vk);
+                    if !still {
+                        up.push(Input::Key(*vk));
+                    }
+                    still
+                });
+            }
+        }
+        if let Ok(mut set) = MOUSE_DOWN.lock() {
+            if let Some(set) = set.as_mut() {
+                // VK_MBUTTON 4, VK_XBUTTON1 5, VK_XBUTTON2 6
+                set.retain(|b| {
+                    let still = held(*b + 2);
+                    if !still {
+                        up.push(Input::Mouse(*b));
+                    }
+                    still
+                });
+            }
+        }
+        for input in up {
+            emit(input, false);
+        }
+    }
+
+    fn mouse_state(button: u32, down: bool) {
+        if let Ok(mut set) = MOUSE_DOWN.lock() {
+            let set = set.get_or_insert_with(Default::default);
+            if down {
+                set.insert(button);
+            } else {
+                set.remove(&button);
+            }
+        }
+        emit(Input::Mouse(button), down);
+    }
 
     unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
@@ -323,12 +374,12 @@ mod platform {
         if code >= 0 {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
             match wparam {
-                WM_MBUTTONDOWN => emit(Input::Mouse(2), true),
-                WM_MBUTTONUP => emit(Input::Mouse(2), false),
+                WM_MBUTTONDOWN => mouse_state(2, true),
+                WM_MBUTTONUP => mouse_state(2, false),
                 WM_XBUTTONDOWN | WM_XBUTTONUP => {
                     // XBUTTON1 = 1 -> Mouse 4 (button 3), XBUTTON2 = 2 -> Mouse 5
                     let x = (info.mouseData >> 16) & 0xFFFF;
-                    emit(Input::Mouse(2 + x), wparam == WM_XBUTTONDOWN);
+                    mouse_state(2 + x, wparam == WM_XBUTTONDOWN);
                 }
                 _ => {}
             }
@@ -355,8 +406,14 @@ mod platform {
                     return;
                 }
                 let _ = tx.send(Ok(()));
+                // a thread timer: WM_TIMER arrives in this loop every 100 ms
+                SetTimer(std::ptr::null_mut(), 0, 100, None);
                 let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_TIMER {
+                        release_missed();
+                    }
+                }
             })
             .map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?

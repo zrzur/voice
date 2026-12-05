@@ -88,7 +88,10 @@ impl Overlay {
             .filter(|p| !settings.overlay_speaking_only || p.speaking)
             .cloned()
             .collect();
-        let want = settings.overlay && in_call && !list.is_empty();
+        // only while someone else is in the call with you (alone, there is
+        // nobody to show), and only when there is someone to list
+        let others = people.iter().any(|p| !p.me);
+        let want = settings.overlay && in_call && others && !list.is_empty();
         // only touch the model when something changed: no redraw otherwise
         let same = self.people.row_count() == list.len()
             && list.iter().enumerate().all(|(i, p)| self.people.row_data(i).as_ref() == Some(p));
@@ -214,6 +217,11 @@ thread_local! {
     static MAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Is the overlay window being made right now (for the window hook)?
+pub fn making() -> bool {
+    MAKING.with(|m| m.get())
+}
+
 /// Only for the overlay window: made without focus and kept out of the
 /// taskbar from the start (the window hook in main.rs)
 pub fn attributes(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
@@ -234,13 +242,14 @@ mod native {
     use super::{winit, Area, Front};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-        HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetWindowThreadProcessId, IsZoomed, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+        SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     /// The overlay's background, #010001, which Windows leaves out (0x00BBGGRR)
@@ -257,6 +266,15 @@ mod native {
         let _ = w.set_cursor_hittest(false);
         let Some(hwnd) = hwnd(w) else { return };
         unsafe {
+            // Windows 11 draws a 1 px border, round corners and a shadow
+            // around top-level windows: none of them here, only the people
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWA_BORDER_COLOR: u32 = 34;
+            const DWMWCP_DONOTROUND: u32 = 1;
+            const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+            for (attr, value) in [(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND), (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)] {
+                DwmSetWindowAttribute(hwnd, attr, &value as *const u32 as *const core::ffi::c_void, 4);
+            }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let want = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | want);
@@ -305,7 +323,13 @@ mod native {
             let m = info.rcMonitor;
             let area = Area { x: m.left, y: m.top, w: (m.right - m.left) as u32, h: (m.bottom - m.top) as u32 };
             let mut r: RECT = std::mem::zeroed();
-            let full_screen = GetWindowRect(fg, &mut r) != 0
+            // a maximised app with a title bar (a browser, this chat app)
+            // also covers the screen when the taskbar hides itself: it is
+            // not a game
+            let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+            let app_window = IsZoomed(fg) != 0 && style & WS_CAPTION == WS_CAPTION;
+            let full_screen = !app_window
+                && GetWindowRect(fg, &mut r) != 0
                 && r.left <= m.left
                 && r.top <= m.top
                 && r.right >= m.right

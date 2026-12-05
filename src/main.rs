@@ -59,9 +59,11 @@ enum Cmd {
     User(serde_json::Value),
     Join(String),
     Rejoin(String),
-    Joined(String, anyhow::Result<Call>),
+    /// A join finished: (the join's number, channel, the call)
+    Joined(u64, String, anyhow::Result<Call>),
     Leave,
-    CallEvent(CallEvent),
+    /// Something happened in the call with this join number
+    CallEvent(u64, CallEvent),
     ToggleMute,
     ToggleDeafen,
     ToggleServer(String),
@@ -87,8 +89,11 @@ enum Cmd {
     /// Settings: hear yourself, play a test sound
     HearMyself(bool),
     TestSound,
-    BindPtt,
+    /// Choose the key for "ptt", "mute", "deafen" or "overlay"
+    Bind(String),
     Bound(Input),
+    /// The overlay key: show or hide the overlay
+    ToggleOverlay,
     PttHeld(bool),
     Tick,
     ClearError(u64),
@@ -121,6 +126,10 @@ struct View {
     deafened: bool,
     ptt: bool,
     ptt_label: String,
+    mute_label: String,
+    deafen_label: String,
+    overlay_label: String,
+    binding_for: String,
     ptt_held: bool,
     can_speak: bool,
     can_hear: bool,
@@ -135,6 +144,39 @@ struct View {
     hearing_myself: bool,
     voice_passing: bool,
 }
+
+/// Tries to go back into a call after the connection dropped
+const MAX_REJOINS: u32 = 8;
+
+/// The keys that work anywhere, inside games too
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Keys {
+    ptt: Option<Input>,
+    mute: Option<Input>,
+    deafen: Option<Input>,
+    overlay: Option<Input>,
+}
+
+impl Keys {
+    fn from_settings(s: &Settings) -> Self {
+        Self {
+            ptt: Input::from_code(&s.ptt_key),
+            mute: Input::from_code(&s.mute_key),
+            deafen: Input::from_code(&s.deafen_key),
+            overlay: Input::from_code(&s.overlay_key),
+        }
+    }
+
+    fn any_shortcut(&self) -> bool {
+        self.mute.is_some() || self.deafen.is_some() || self.overlay.is_some()
+    }
+}
+
+/// The key that cancels choosing a key (and clears the one chosen)
+#[cfg(target_os = "macos")]
+const CANCEL_KEY: Input = Input::Key(53);
+#[cfg(not(target_os = "macos"))]
+const CANCEL_KEY: Input = Input::Key(0x1B);
 
 const PALETTE: [(u8, u8, u8); 8] = [
     (0xE0, 0x19, 0x5F),
@@ -179,6 +221,10 @@ struct Controller {
     call_channel: Option<String>,
     call_state: String,
     leaving_on_purpose: bool,
+    /// Counts joins and leaves: a finished join or a call event that carries
+    /// an older number belongs to a call already left, and is ignored (the
+    /// "left" of the old room must not end the new one)
+    call_number: u64,
     speakers: HashSet<String>,
     muted: bool,
     deafened: bool,
@@ -187,7 +233,9 @@ struct Controller {
     can_hear: bool,
     ptt_allowed: bool,
     binding: Arc<AtomicBool>,
-    ptt_key: Arc<parking_lot::Mutex<Option<Input>>>,
+    /// Which action the next key press is for, while `binding`
+    binding_for: String,
+    keys: Arc<parking_lot::Mutex<Keys>>,
     fetching: HashSet<String>,
     voice_levels: Vec<(u32, u64)>,
     /// Device names, read when Settings opens (not on every refresh)
@@ -430,7 +478,8 @@ impl Controller {
             }
         }
 
-        let key = Input::from_code(&self.settings.ptt_key);
+        let keys = Keys::from_settings(&self.settings);
+        let label = |k: Option<Input>| k.map(|k| k.label()).unwrap_or_default();
         let (inputs, outputs) = (&self.inputs, &self.outputs);
         let index = |list: &[String], name: &str| {
             list.iter().position(|n| n == name).map(|i| i as i32 + 1).unwrap_or(0)
@@ -461,7 +510,11 @@ impl Controller {
             muted: self.muted,
             deafened: self.deafened,
             ptt: self.settings.push_to_talk,
-            ptt_label: key.map(|k| k.label()).unwrap_or_default(),
+            ptt_label: label(keys.ptt),
+            mute_label: label(keys.mute),
+            deafen_label: label(keys.deafen),
+            overlay_label: label(keys.overlay),
+            binding_for: self.binding_for.clone(),
             ptt_held: self.ptt_held,
             can_speak: self.can_speak,
             can_hear: self.can_hear,
@@ -586,6 +639,7 @@ impl Controller {
 
     async fn leave_call(&mut self) {
         self.leaving_on_purpose = true;
+        self.call_number += 1;
         if let Some(call) = self.call.take() {
             call.leave().await;
         }
@@ -659,6 +713,8 @@ impl Controller {
         self.can_speak = self.model.access(&channel) != model::Access::ListenOnly;
         self.can_hear = true;
         self.leaving_on_purpose = false;
+        self.call_number += 1;
+        let number = self.call_number;
         self.apply_processing();
         self.sync_audio_flags();
         let quality = self.quality(&channel);
@@ -687,7 +743,7 @@ impl Controller {
                 let fwd = tx.clone();
                 tokio::spawn(async move {
                     while let Some(e) = erx.recv().await {
-                        if fwd.send(Cmd::CallEvent(e)).is_err() {
+                        if fwd.send(Cmd::CallEvent(number, e)).is_err() {
                             break;
                         }
                     }
@@ -698,10 +754,10 @@ impl Controller {
             .await;
             match result {
                 Ok((ch, call)) => {
-                    let _ = tx.send(Cmd::Joined(ch, Ok(call)));
+                    let _ = tx.send(Cmd::Joined(number, ch, Ok(call)));
                 }
                 Err(e) => {
-                    let _ = tx.send(Cmd::Joined(String::new(), Err(e)));
+                    let _ = tx.send(Cmd::Joined(number, String::new(), Err(e)));
                 }
             }
         });
@@ -717,7 +773,7 @@ impl Controller {
             .map(|(_, b)| *b)
             .unwrap_or(64_000);
         let music = self.settings.high_quality;
-        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice }, music }
+        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice } }
     }
 
     /// Music mode turns every voice treatment off (they damage music).
@@ -769,12 +825,16 @@ impl Controller {
         }
     }
 
-    fn start_ptt(&mut self) {
-        if !self.settings.push_to_talk {
+    /// Listen to the keyboard and mouse anywhere only while something needs
+    /// it (push to talk, a shortcut, choosing a key): otherwise no hook runs.
+    fn start_keys(&mut self) {
+        let keys = *self.keys.lock();
+        let needed = self.settings.push_to_talk || keys.any_shortcut() || self.binding.load(Ordering::Relaxed);
+        if !needed {
             zrzur_hotkey::stop();
             return;
         }
-        let (tx, key, binding) = (self.tx.clone(), self.ptt_key.clone(), self.binding.clone());
+        let (tx, keys, binding) = (self.tx.clone(), self.keys.clone(), self.binding.clone());
         let shared = self.shared.clone();
         let result = zrzur_hotkey::listen(move |input, down| {
             if binding.load(Ordering::Relaxed) {
@@ -784,10 +844,24 @@ impl Controller {
                 }
                 return;
             }
-            if *key.lock() == Some(input) {
+            let keys = *keys.lock();
+            let some = Some(input);
+            if shared.ptt_mode.load(Ordering::Relaxed) && keys.ptt == some {
                 // the audio thread reads this at once; the UI hears later
                 shared.ptt_open.store(down, Ordering::Relaxed);
                 let _ = tx.send(Cmd::PttHeld(down));
+            }
+            // shortcuts act on the press, once (held keys do not repeat)
+            if down {
+                if keys.mute == some {
+                    let _ = tx.send(Cmd::ToggleMute);
+                }
+                if keys.deafen == some {
+                    let _ = tx.send(Cmd::ToggleDeafen);
+                }
+                if keys.overlay == some {
+                    let _ = tx.send(Cmd::ToggleOverlay);
+                }
             }
         });
         self.ptt_allowed = result.is_ok() && zrzur_hotkey::allowed();
@@ -1000,7 +1074,13 @@ impl Controller {
                 self.leave_call().await;
                 self.join(ch, None);
             }
-            Cmd::Joined(ch, result) => match result {
+            // a join from before a leave or another join: not wanted any more
+            Cmd::Joined(number, _, result) if number != self.call_number => {
+                if let Ok(call) = result {
+                    call.leave().await;
+                }
+            }
+            Cmd::Joined(_, ch, result) => match result {
                 Ok(call) => {
                     if self.call_channel.is_none() {
                         // left while connecting
@@ -1015,13 +1095,29 @@ impl Controller {
                     }
                 }
                 Err(e) => {
+                    // going back in after a drop: the network is often still
+                    // down for a while (Wi-Fi, waking up): keep trying, with
+                    // longer waits, before giving up
+                    if self.rejoins > 0 && self.rejoins < MAX_REJOINS {
+                        if let Some(ch) = self.call_channel.clone() {
+                            self.rejoins += 1;
+                            log::warn!("joining again failed ({e:#}); try {}", self.rejoins);
+                            self.call_state = "Reconnecting…".into();
+                            self.schedule_rejoin(ch);
+                            self.render();
+                            return true;
+                        }
+                    }
                     self.call_channel = None;
                     self.call_state.clear();
+                    self.rejoins = 0;
                     self.show_error(format!("Could not join: {e:#}"));
                 }
             },
             Cmd::Leave => self.leave_call().await,
-            Cmd::CallEvent(e) => match e {
+            // from a call already left
+            Cmd::CallEvent(number, _) if number != self.call_number => {}
+            Cmd::CallEvent(_, e) => match e {
                 CallEvent::Speakers(ids) => self.speakers = ids.into_iter().collect(),
                 CallEvent::Reconnecting => self.call_state = "Reconnecting…".into(),
                 CallEvent::Reconnected => self.call_state = "Connected".into(),
@@ -1051,18 +1147,13 @@ impl Controller {
                     let final_reason = ["Duplicate", "ParticipantRemoved", "RoomDeleted", "ClientInitiated"]
                         .iter()
                         .any(|r| reason.contains(r));
-                    if !on_purpose && !final_reason && self.rejoins < 5 {
+                    if !on_purpose && !final_reason && self.rejoins < MAX_REJOINS {
                         if let Some(ch) = channel {
                             self.rejoins += 1;
                             log::warn!("call ended ({reason}); joining again, try {}", self.rejoins);
                             self.call_channel = Some(ch.clone());
                             self.call_state = "Reconnecting…".into();
-                            let tx = self.tx.clone();
-                            let wait = Duration::from_secs(self.rejoins as u64);
-                            tokio::spawn(async move {
-                                tokio::time::sleep(wait).await;
-                                let _ = tx.send(Cmd::Rejoin(ch));
-                            });
+                            self.schedule_rejoin(ch);
                             self.render();
                             return true;
                         }
@@ -1135,7 +1226,7 @@ impl Controller {
                 self.inputs = audio::input_names();
                 self.outputs = audio::output_names();
                 if self.settings.push_to_talk {
-                    self.start_ptt();
+                    self.start_keys();
                 }
                 self.sync_ticker();
                 self.sync_mic_test();
@@ -1180,7 +1271,7 @@ impl Controller {
                     "ptt" => {
                         self.settings.push_to_talk = on;
                         self.ptt_held = false;
-                        self.start_ptt();
+                        self.start_keys();
                     }
                     _ => {}
                 }
@@ -1206,19 +1297,43 @@ impl Controller {
                 self.shared.set_loopback(on);
             }
             Cmd::TestSound => self.shared.play_test_sound(),
-            Cmd::BindPtt => {
-                self.start_ptt();
-                if self.ptt_allowed {
-                    let now = !self.binding.load(Ordering::Relaxed);
-                    self.binding.store(now, Ordering::Relaxed);
+            Cmd::Bind(action) => {
+                // pressing the same button again stops choosing
+                let again = self.binding.load(Ordering::Relaxed) && self.binding_for == action;
+                self.binding.store(!again, Ordering::Relaxed);
+                self.binding_for = if again { String::new() } else { action };
+                self.start_keys();
+                if !self.ptt_allowed {
+                    self.binding.store(false, Ordering::Relaxed);
+                    self.binding_for.clear();
                 }
             }
             Cmd::Bound(input) => {
-                if input != Input::Key(53) && input != Input::Key(0x1B) {
-                    self.settings.ptt_key = input.to_code();
-                    *self.ptt_key.lock() = Some(input);
+                let action = std::mem::take(&mut self.binding_for);
+                if let Some(slot) = self.settings.key_for(&action) {
+                    // Escape clears the key instead
+                    *slot = if input == CANCEL_KEY { String::new() } else { input.to_code() };
+                    // one key, one action: taken from any other action
+                    let code = slot.clone();
+                    if !code.is_empty() {
+                        for other in ["ptt", "mute", "deafen", "overlay"] {
+                            if other != action {
+                                if let Some(o) = self.settings.key_for(other) {
+                                    if *o == code {
+                                        o.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    *self.keys.lock() = Keys::from_settings(&self.settings);
                     self.settings.save();
                 }
+                self.start_keys();
+            }
+            Cmd::ToggleOverlay => {
+                self.settings.overlay = !self.settings.overlay;
+                self.settings.save();
             }
             Cmd::OverlayPick(what, i) => {
                 let i = i.clamp(0, 3) as u8;
@@ -1261,6 +1376,17 @@ impl Controller {
         }
         self.render();
         true
+    }
+
+    /// Go back into `ch` after a wait that grows with each try (1, 2, 4, 8,
+    /// then 15 s: about a minute in all)
+    fn schedule_rejoin(&self, ch: String) {
+        let tx = self.tx.clone();
+        let wait = Duration::from_secs((1u64 << (self.rejoins.saturating_sub(1)).min(4)).min(15));
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = tx.send(Cmd::Rejoin(ch));
+        });
     }
 
     fn restart_audio(&mut self) {
@@ -1324,6 +1450,10 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_deafened(v.deafened);
     ui.set_ptt(v.ptt);
     ui.set_ptt_label(v.ptt_label.into());
+    ui.set_mute_label(v.mute_label.into());
+    ui.set_deafen_label(v.deafen_label.into());
+    ui.set_overlay_label(v.overlay_label.into());
+    ui.set_binding_for(v.binding_for.into());
     ui.set_ptt_held(v.ptt_held);
     ui.set_can_speak(v.can_speak);
     ui.set_can_hear(v.can_hear);
@@ -1395,8 +1525,16 @@ fn main() -> anyhow::Result<()> {
             };
             // Windows: no light system frame; our dark top strip carries
             // minimize and close on the right, with Windows 11 round corners
+            // (not the overlay: it gets no frame, corners or shadow at all,
+            // or Windows draws a glass box around it)
             #[cfg(target_os = "windows")]
-            let attrs = {
+            let attrs = if overlay::making() {
+                use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+                attrs
+                    .with_decorations(false)
+                    .with_undecorated_shadow(false)
+                    .with_corner_preference(CornerPreference::DoNotRound)
+            } else {
                 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
                 use slint::winit_030::winit::platform::windows::IconExtWindows;
                 use slint::winit_030::winit::window::Icon;
@@ -1532,7 +1670,7 @@ fn main() -> anyhow::Result<()> {
         let t = tx.clone();
         ui.on_level(move |n, v| drop(t.send(Cmd::Level(n.into(), v))));
         let t = tx.clone();
-        ui.on_bind_ptt(move || drop(t.send(Cmd::BindPtt)));
+        ui.on_bind_key(move |what| drop(t.send(Cmd::Bind(what.into()))));
         let t = tx.clone();
         ui.on_sign_out(move || drop(t.send(Cmd::SignOut)));
     }
@@ -1581,7 +1719,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    let key = Input::from_code(&settings.ptt_key);
+    let keys = Keys::from_settings(&settings);
     let mut controller = Controller {
         tx: tx.clone(),
         ui: ui.as_weak(),
@@ -1603,6 +1741,7 @@ fn main() -> anyhow::Result<()> {
         call_channel: None,
         call_state: String::new(),
         leaving_on_purpose: false,
+        call_number: 0,
         speakers: HashSet::new(),
         muted: false,
         deafened: false,
@@ -1611,7 +1750,8 @@ fn main() -> anyhow::Result<()> {
         can_hear: true,
         ptt_allowed: true,
         binding: Arc::new(AtomicBool::new(false)),
-        ptt_key: Arc::new(parking_lot::Mutex::new(key)),
+        binding_for: String::new(),
+        keys: Arc::new(parking_lot::Mutex::new(keys)),
         fetching: HashSet::new(),
         voice_levels: Vec::new(),
         inputs: Vec::new(),
@@ -1684,9 +1824,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
         }
-        if controller.settings.push_to_talk {
-            controller.start_ptt();
-        }
+        *controller.keys.lock() = Keys::from_settings(&controller.settings);
+        controller.start_keys();
         controller.sync_audio_flags();
         controller.render();
         while let Some(cmd) = rx.recv().await {

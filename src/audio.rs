@@ -22,8 +22,23 @@ use tokio::sync::mpsc;
 
 pub const RATE: u32 = 48_000;
 pub const FRAME: usize = (RATE / 100) as usize; // 10 ms
-/// Most audio kept for one person before the oldest is dropped (latency cap).
-const MAX_PEER_BUFFER: usize = FRAME * 12;
+/// Most audio kept for one person before the oldest is dropped (a hard
+/// latency cap, only reached after a long stall)
+const MAX_PEER_BUFFER: usize = FRAME * 30;
+/// How much of a person's audio waits before it plays (the playout delay).
+/// It starts at 40 ms, grows by 10 ms after each gap (a busy computer or a
+/// jittery network) up to 120 ms, and shrinks again after 10 s without one.
+const START_TARGET: usize = 4;
+const MIN_TARGET: usize = 3;
+const MAX_TARGET: usize = 12;
+const CALM_FRAMES: u32 = 1000;
+/// More than this many frames above the target: play slightly faster (one
+/// sample in 480 dropped, inaudible) until back near the target. This
+/// follows the small clock difference between the sender and the speakers
+/// without cutting the sound.
+const CATCH_UP_ABOVE: usize = 4;
+/// Push to talk stays open this long after the key is let go
+const PTT_RELEASE_MS: u128 = 200;
 /// Your own voice in the settings test (never a real person's id)
 const LOOPBACK: &str = "\u{0}loopback";
 
@@ -35,6 +50,88 @@ unsafe impl Send for Apm {}
 pub struct Peer {
     buf: VecDeque<i16>,
     pub gain: f32,
+    /// Playing (enough audio was waiting), or waiting to start again
+    playing: bool,
+    /// Playout delay in frames (see START_TARGET)
+    target: usize,
+    /// Frames played since the last gap
+    calm: u32,
+    /// The last sample played: a gap fades out from it instead of jumping to 0
+    last: f32,
+}
+
+impl Peer {
+    fn new(gain: f32) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(MAX_PEER_BUFFER),
+            gain,
+            playing: false,
+            target: START_TARGET,
+            calm: 0,
+            last: 0.0,
+        }
+    }
+
+    /// Add this person's next 10 ms to `acc`. Starts only once `target`
+    /// frames wait (fading in), fades out on a gap and waits again with a
+    /// longer delay, and catches up smoothly when too much is waiting.
+    fn play_into(&mut self, acc: &mut [f32; FRAME]) {
+        if !self.playing {
+            if self.buf.len() < self.target * FRAME {
+                return;
+            }
+            self.playing = true;
+            self.calm = 0;
+            // fade in over the first frame: no click when a voice starts
+            for (i, (a, s)) in acc.iter_mut().zip(self.buf.drain(..FRAME)).enumerate() {
+                let v = s as f32 * (i as f32 / FRAME as f32);
+                *a += v * self.gain;
+                self.last = v;
+            }
+            return;
+        }
+        if self.buf.len() < FRAME {
+            // a gap: fade what is left to silence over this frame, then wait
+            // for a longer delay before playing again
+            let have = self.buf.len();
+            let mut v = self.last;
+            for (i, a) in acc.iter_mut().enumerate() {
+                let fade = 1.0 - i as f32 / FRAME as f32;
+                v = if i < have { self.buf[i] as f32 } else { v * 0.98 };
+                *a += v * fade * self.gain;
+            }
+            self.buf.clear();
+            self.last = 0.0;
+            self.playing = false;
+            self.target = (self.target + 1).min(MAX_TARGET);
+            return;
+        }
+        // waiting too much: take FRAME + 1 samples into FRAME (0.2 % faster)
+        let take = if self.buf.len() > (self.target + CATCH_UP_ABOVE) * FRAME { FRAME + 1 } else { FRAME };
+        if take == FRAME {
+            for (a, s) in acc.iter_mut().zip(self.buf.drain(..FRAME)) {
+                *a += s as f32 * self.gain;
+                self.last = s as f32;
+            }
+        } else {
+            let step = take as f32 / FRAME as f32;
+            for (i, a) in acc.iter_mut().enumerate() {
+                let pos = i as f32 * step;
+                let j = pos as usize;
+                let frac = pos - j as f32;
+                let (x0, x1) = (self.buf[j] as f32, self.buf[(j + 1).min(take - 1)] as f32);
+                let v = x0 + (x1 - x0) * frac;
+                *a += v * self.gain;
+                self.last = v;
+            }
+            self.buf.drain(..take);
+        }
+        self.calm += 1;
+        if self.calm >= CALM_FRAMES && self.target > MIN_TARGET {
+            self.target -= 1;
+            self.calm = 0;
+        }
+    }
 }
 
 /// State shared between the call, the UI and the audio callbacks.
@@ -168,7 +265,7 @@ impl Shared {
     }
 
     pub fn add_peer(&self, id: &str, gain: f32) {
-        self.peers.lock().insert(id.to_string(), Peer { buf: VecDeque::with_capacity(MAX_PEER_BUFFER), gain });
+        self.peers.lock().insert(id.to_string(), Peer::new(gain));
     }
 
     pub fn remove_peer(&self, id: &str) {
@@ -203,13 +300,7 @@ impl Shared {
         {
             let mut peers = self.peers.lock();
             for p in peers.values_mut() {
-                // wait for a little audio before starting a person (fewer gaps)
-                if p.buf.len() < FRAME {
-                    continue;
-                }
-                for (a, s) in acc.iter_mut().zip(p.buf.drain(..FRAME)) {
-                    *a += s as f32 * p.gain;
-                }
+                p.play_into(&mut acc);
             }
         }
         let master = f32::from_bits(self.out_gain.load(Ordering::Relaxed));
@@ -367,6 +458,7 @@ pub struct Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.stop.send(());
+        crate::memory::AUDIO_RUNNING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -379,6 +471,7 @@ pub fn start(
     frames: mpsc::Sender<Vec<i16>>,
 ) -> Engine {
     let (stop, stopped) = std_mpsc::channel::<()>();
+    crate::memory::AUDIO_RUNNING.fetch_add(1, Ordering::Relaxed);
     std::thread::Builder::new()
         .name("audio".into())
         .spawn(move || {
@@ -432,12 +525,16 @@ struct Gate {
 
 impl Gate {
     const OPEN_AT: f32 = 0.6;
-    /// frames of look-ahead: the 30 ms a voice must last before it opens
-    const AHEAD: usize = 3;
-    /// 350 ms after the last voice frame goes out
-    const HOLD_FRAMES: u32 = 35 + Self::AHEAD as u32;
+    /// once open, a softer voice keeps it open (the quiet end of a word)
+    const KEEP_AT: f32 = 0.3;
+    /// frames of look-ahead: 40 ms, so the soft sound before a vowel ("s",
+    /// "f", "h", which the voice score sees late) is already let through
+    const AHEAD: usize = 4;
+    /// 450 ms after the last voice frame goes out
+    const HOLD_FRAMES: u32 = 45 + Self::AHEAD as u32;
     const ATTACK: f32 = 1.0 / (RATE as f32 * 0.005);
-    const RELEASE: f32 = 1.0 / (RATE as f32 * 0.025);
+    /// closing fades over 80 ms: a word's tail dies away instead of a cut
+    const RELEASE: f32 = 1.0 / (RATE as f32 * 0.08);
 
     fn new() -> Self {
         let ahead = std::iter::repeat_n([0i16; FRAME], Self::AHEAD).collect();
@@ -453,11 +550,11 @@ impl Gate {
         if let Some(out) = self.ahead.pop_front() {
             frame.copy_from_slice(&out);
         }
-        // open on three voice frames in a row (30 ms), or at once while it is
-        // already open (the end of a word) or on a sure voice
+        // open on two voice frames in a row (20 ms: a click is one), or on a
+        // sure voice; while open, a softer voice keeps it open
         let sure = voice >= 0.97;
-        let held = self.hold > 0 && voice >= Self::OPEN_AT;
-        let started = voice >= Self::OPEN_AT && self.last >= Self::OPEN_AT && self.before_last >= Self::OPEN_AT;
+        let held = self.hold > 0 && voice >= Self::KEEP_AT;
+        let started = voice >= Self::OPEN_AT && self.last >= Self::OPEN_AT;
         self.before_last = self.last;
         self.last = voice;
         if sure || held || started {
@@ -560,46 +657,32 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
     let channels = config.channels as usize;
     let mut resampler = Resampler::new(config.sample_rate, RATE);
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
-    let mut pending: Vec<f32> = Vec::with_capacity(4096);
-    let mut last_voice = Instant::now() - std::time::Duration::from_secs(10);
-    let mut chain = MicChain::new();
     shared.load_deep();
-    let shared = shared.clone();
+
+    // The device's callback only mixes to mono and resamples; the cleaning
+    // (WebRTC, RNNoise, DeepFilterNet: up to a few ms per 10 ms) runs on its
+    // own thread, so a slow moment there never makes the device drop audio.
+    // The thread ends when the stream (and with it this sender) is dropped.
+    // bounded (~200 ms): if the cleaning ever falls behind, new audio is
+    // dropped instead of the delay growing without end
+    let (raw_tx, raw_rx) = std_mpsc::sync_channel::<Vec<f32>>(20);
+    {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("mic-clean".into())
+            .spawn(move || clean_mic(&shared, &raw_rx, &frames))
+            .map_err(|e| anyhow::anyhow!("microphone thread: {e}"))?;
+    }
 
     let mut handle = move |data: &[f32]| {
         mono.clear();
         for chunk in data.chunks(channels) {
             mono.push(chunk.iter().sum::<f32>() / channels as f32);
         }
-        resampler.run(&mono, &mut pending);
-        while pending.len() >= FRAME {
-            let mut frame: Vec<i16> = pending.drain(..FRAME).map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
-            chain.clean(&shared, &mut frame);
-            // your own microphone volume (Settings), after the cleaning
-            let gain = f32::from_bits(shared.mic_gain.load(Ordering::Relaxed));
-            if gain != 1.0 {
-                for s in frame.iter_mut() {
-                    *s = (*s as f32 * gain).clamp(-32768.0, 32767.0) as i16;
-                }
-            }
-            // level for the meter and the "you are speaking" ring
-            let rms = (frame.iter().map(|s| (*s as f32 / 32768.0).powi(2)).sum::<f32>() / FRAME as f32).sqrt();
-            shared.level.store(rms.to_bits(), Ordering::Relaxed);
-            let open = shared.transmit.load(Ordering::Relaxed)
-                && !shared.deafened.load(Ordering::Relaxed)
-                && (!shared.ptt_mode.load(Ordering::Relaxed) || shared.ptt_open.load(Ordering::Relaxed));
-            if open && rms > 0.012 {
-                last_voice = Instant::now();
-            }
-            shared.speaking.store(open && last_voice.elapsed().as_millis() < 300, Ordering::Relaxed);
-            if !open {
-                frame.iter_mut().for_each(|s| *s = 0);
-            }
-            if shared.loopback.load(Ordering::Relaxed) {
-                shared.push_peer(LOOPBACK, &frame);
-            }
-            // never wait in the audio callback: a full queue drops a frame
-            let _ = frames.try_send(frame);
+        let mut out = Vec::with_capacity(mono.len() * 2 + 64);
+        resampler.run(&mono, &mut out);
+        if !out.is_empty() {
+            let _ = raw_tx.try_send(out);
         }
     };
 
@@ -623,6 +706,52 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
     };
     stream.play()?;
     Ok(stream)
+}
+
+/// The microphone's cleaning thread: 10 ms frames, cleaned, at your volume,
+/// measured for the meter, silenced when muted, then sent to the call.
+fn clean_mic(shared: &Arc<Shared>, raw: &std_mpsc::Receiver<Vec<f32>>, frames: &mpsc::Sender<Vec<i16>>) {
+    let mut pending: Vec<f32> = Vec::with_capacity(4096);
+    let mut last_voice = Instant::now() - std::time::Duration::from_secs(10);
+    // push to talk lets go a moment after the key: the cleaning is up to
+    // 30 ms behind the key, and the last syllable often comes as you let go
+    let mut ptt_seen = Instant::now() - std::time::Duration::from_secs(10);
+    let mut chain = MicChain::new();
+    while let Ok(samples) = raw.recv() {
+        pending.extend_from_slice(&samples);
+        while pending.len() >= FRAME {
+            let mut frame: Vec<i16> = pending.drain(..FRAME).map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
+            chain.clean(shared, &mut frame);
+            // your own microphone volume (Settings), after the cleaning
+            let gain = f32::from_bits(shared.mic_gain.load(Ordering::Relaxed));
+            if gain != 1.0 {
+                for s in frame.iter_mut() {
+                    *s = (*s as f32 * gain).clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+            // level for the meter and the "you are speaking" ring
+            let rms = (frame.iter().map(|s| (*s as f32 / 32768.0).powi(2)).sum::<f32>() / FRAME as f32).sqrt();
+            shared.level.store(rms.to_bits(), Ordering::Relaxed);
+            if shared.ptt_open.load(Ordering::Relaxed) {
+                ptt_seen = Instant::now();
+            }
+            let open = shared.transmit.load(Ordering::Relaxed)
+                && !shared.deafened.load(Ordering::Relaxed)
+                && (!shared.ptt_mode.load(Ordering::Relaxed) || ptt_seen.elapsed().as_millis() < PTT_RELEASE_MS);
+            if open && rms > 0.012 {
+                last_voice = Instant::now();
+            }
+            shared.speaking.store(open && last_voice.elapsed().as_millis() < 300, Ordering::Relaxed);
+            if !open {
+                frame.iter_mut().for_each(|s| *s = 0);
+            }
+            if shared.loopback.load(Ordering::Relaxed) {
+                shared.push_peer(LOOPBACK, &frame);
+            }
+            // never wait here either: a full queue drops a frame
+            let _ = frames.try_send(frame);
+        }
+    }
 }
 
 fn open_output(shared: &Arc<Shared>, name: &str) -> anyhow::Result<cpal::Stream> {
@@ -745,13 +874,81 @@ mod tests {
         let shared = Shared::new();
         shared.add_peer("a", 2.0);
         shared.add_peer("b", 0.0);
-        shared.push_peer("a", &[100i16; FRAME]);
-        shared.push_peer("b", &[100i16; FRAME]);
         let mut out = [0i16; FRAME];
-        shared.mix(&mut out);
-        assert!(out.iter().all(|s| *s == 200));
+        // less than the playout delay waits: nothing plays yet
+        for _ in 0..START_TARGET - 1 {
+            shared.push_peer("a", &[100i16; FRAME]);
+            shared.push_peer("b", &[100i16; FRAME]);
+        }
         shared.mix(&mut out);
         assert!(out.iter().all(|s| *s == 0));
+        shared.push_peer("a", &[100i16; FRAME]);
+        shared.push_peer("b", &[100i16; FRAME]);
+        // the first frame fades in, the next ones play at each volume
+        shared.mix(&mut out);
+        assert_eq!(out[0], 0);
+        assert!(out[FRAME - 1] > 190);
+        shared.mix(&mut out);
+        assert!(out.iter().all(|s| *s == 200));
+    }
+
+    /// Audio that arrives unevenly (two frames, then none, as a busy
+    /// computer delivers it) plays without a single gap once started.
+    #[test]
+    fn uneven_arrival_plays_without_gaps() {
+        let shared = Shared::new();
+        shared.add_peer("a", 1.0);
+        let mut out = [0i16; FRAME];
+        let mut silent_after_start = 0;
+        let mut started = false;
+        for tick in 0..400 {
+            // 20 ms of audio every other 10 ms tick, with a 30 ms burst late
+            // every 50 ticks
+            if tick % 2 == 0 && tick % 50 != 0 {
+                shared.push_peer("a", &[1000i16; FRAME * 2]);
+            }
+            if tick % 50 == 3 {
+                shared.push_peer("a", &[1000i16; FRAME * 2]);
+            }
+            shared.mix(&mut out);
+            if out[FRAME / 2] > 0 {
+                started = true;
+            } else if started {
+                silent_after_start += 1;
+            }
+        }
+        assert!(started);
+        assert!(silent_after_start <= 2, "{silent_after_start} silent frames");
+    }
+
+    #[test]
+    fn gap_fades_out_and_waits_longer() {
+        let shared = Shared::new();
+        shared.add_peer("a", 1.0);
+        let mut out = [0i16; FRAME];
+        shared.push_peer("a", &[1000i16; FRAME * START_TARGET]);
+        for _ in 0..START_TARGET {
+            shared.mix(&mut out);
+        }
+        // nothing left: this frame fades to silence instead of a hard cut
+        shared.mix(&mut out);
+        assert!(out[0] > 900 && out[FRAME - 1].abs() < 50, "{} {}", out[0], out[FRAME - 1]);
+        assert_eq!(shared.peers.lock()["a"].target, START_TARGET + 1);
+        assert!(!shared.peers.lock()["a"].playing);
+    }
+
+    #[test]
+    fn too_much_waiting_catches_up() {
+        let shared = Shared::new();
+        shared.add_peer("a", 1.0);
+        let mut out = [0i16; FRAME];
+        shared.push_peer("a", &[500i16; FRAME * 20]);
+        let before = shared.peers.lock()["a"].buf.len();
+        shared.mix(&mut out); // starts
+        shared.mix(&mut out); // above target + CATCH_UP_ABOVE: takes one sample more
+        let after = shared.peers.lock()["a"].buf.len();
+        assert_eq!(before - after, FRAME * 2 + 1);
+        assert!(out.iter().all(|s| *s == 500));
     }
 
     #[test]
@@ -793,12 +990,12 @@ mod tests {
         for i in onset..=last_voice {
             assert!(at(i).iter().all(|s| *s == 8000), "frame {i}");
         }
-        // the end of the word is kept for 350 ms
-        for i in last_voice + 1..=last_voice + 34 {
+        // the end of the word is kept for 450 ms
+        for i in last_voice + 1..=last_voice + 44 {
             assert!(at(i).iter().all(|s| *s == 8000), "frame {i}");
         }
-        // then it closes
-        assert!(at(last_voice + 40).iter().all(|s| *s == 0));
+        // then it fades out and closes
+        assert!(at(last_voice + 56).iter().all(|s| *s == 0));
     }
 
     fn read_wav(path: &str) -> Vec<f32> {

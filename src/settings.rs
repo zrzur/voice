@@ -23,6 +23,11 @@ pub struct Settings {
     pub push_to_talk: bool,
     /// `key:49` or `mouse:3`
     pub ptt_key: String,
+    /// Keys that work anywhere, inside games too (empty: none):
+    /// mute, deafen, show or hide the overlay
+    pub mute_key: String,
+    pub deafen_key: String,
+    pub overlay_key: String,
     pub start_minimised: bool,
     /// Open with the computer (a login item)
     pub open_at_login: bool,
@@ -66,6 +71,9 @@ impl Default for Settings {
             high_quality: false,
             push_to_talk: false,
             ptt_key: String::new(),
+            mute_key: String::new(),
+            deafen_key: String::new(),
+            overlay_key: String::new(),
             start_minimised: false,
             open_at_login: false,
             mic_volume: 1.0,
@@ -118,6 +126,17 @@ impl Settings {
                 let _ = std::fs::rename(&tmp, &p);
             }
         }
+    }
+
+    /// The key saved for an action: "ptt", "mute", "deafen" or "overlay"
+    pub fn key_for(&mut self, action: &str) -> Option<&mut String> {
+        Some(match action {
+            "ptt" => &mut self.ptt_key,
+            "mute" => &mut self.mute_key,
+            "deafen" => &mut self.deafen_key,
+            "overlay" => &mut self.overlay_key,
+            _ => return None,
+        })
     }
 
     pub fn volume(&self, user: &str) -> f32 {

@@ -128,6 +128,32 @@ global Icons {
     out property <string> gamepad: "M6 11h4M8 9v4M15 12h.01M18 10h.01 M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z";
 }
 
+// One key you can choose: its name on the left, the key (or "Choose a key")
+// in a button on the right; while choosing, the button asks for a key.
+component KeyRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> key;
+    in property <bool> choosing;
+    callback pick();
+    spacing: 8px;
+    height: 36px;
+    Text { text: label; color: Theme.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+    Rectangle {
+        width: 150px;
+        border-radius: 10px;
+        background: choosing ? Theme.error-bg : kta.has-hover ? Theme.tonal-hover : Theme.tonal;
+        border-width: 1px;
+        border-color: choosing ? Theme.accent : transparent;
+        kta := TouchArea { mouse-cursor: pointer; clicked => { pick(); } }
+        Text {
+            text: choosing ? "Press a key or mouse button…" : key == "" ? "Choose a key" : key;
+            color: choosing ? Theme.accent-text : key == "" ? Theme.muted : Theme.ink;
+            font-size: choosing ? 11px : 12px;
+            font-weight: 600;
+        }
+    }
+}
+
 component Avatar inherits Rectangle {
     in property <string> initial;
     in property <color> tint: Theme.accent;
@@ -1018,6 +1044,11 @@ export component AppWindow inherits Window {
     in property <bool> deafened;
     in property <bool> ptt;
     in property <string> ptt-label;
+    in property <string> mute-label;
+    in property <string> deafen-label;
+    in property <string> overlay-label;
+    // which key is being chosen: "ptt", "mute", "deafen", "overlay"
+    in property <string> binding-for;
     in property <bool> ptt-held;
     // what the voice server lets you do in this call
     in property <bool> can-speak: true;
@@ -1076,7 +1107,7 @@ export component AppWindow inherits Window {
     callback pick-input(int);
     callback pick-output(int);
     callback option(string, bool);
-    callback bind-ptt();
+    callback bind-key(string);
     callback sign-out();
 
     // ---------- start-up (the saved sign-in is read from the keychain) ----------
@@ -1737,7 +1768,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                SectionTitle { text: "PUSH TO TALK"; }
+                SectionTitle { text: "KEYS"; }
                 Card {
                     Toggle {
                         text: "Push to talk";
@@ -1745,27 +1776,18 @@ export component AppWindow inherits Window {
                         checked <=> ptt-mode;
                         toggled(v) => { option("ptt", v); }
                     }
-                    if ptt-mode: Divider {}
-                    if ptt-mode: HorizontalLayout {
-                        spacing: 8px;
-                        height: 36px;
-                        Text { text: "Key"; color: Theme.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
-                        Rectangle {
-                            width: 150px;
-                            border-radius: 10px;
-                            background: binding ? Theme.error-bg : kta.has-hover ? Theme.tonal-hover : Theme.tonal;
-                            border-width: 1px;
-                            border-color: binding ? Theme.accent : transparent;
-                            kta := TouchArea { mouse-cursor: pointer; clicked => { bind-ptt(); } }
-                            Text {
-                                text: binding ? "Press a key or mouse button…" : ptt-label == "" ? "Choose a key" : ptt-label;
-                                color: binding ? Theme.accent-text : Theme.ink;
-                                font-size: binding ? 11px : 12px;
-                                font-weight: 600;
-                            }
-                        }
+                    if ptt-mode: KeyRow { label: "Talk key"; key: ptt-label; choosing: binding && binding-for == "ptt"; pick => { bind-key("ptt"); } }
+                    Divider {}
+                    KeyRow { label: "Mute / unmute"; key: mute-label; choosing: binding && binding-for == "mute"; pick => { bind-key("mute"); } }
+                    KeyRow { label: "Deafen / undeafen"; key: deafen-label; choosing: binding && binding-for == "deafen"; pick => { bind-key("deafen"); } }
+                    KeyRow { label: "Show / hide overlay"; key: overlay-label; choosing: binding && binding-for == "overlay"; pick => { bind-key("overlay"); } }
+                    Text {
+                        text: "These work anywhere, inside games too. Esc while choosing removes a key.";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
-                    if ptt-mode && !ptt-allowed: Text {
+                    if !ptt-allowed: Text {
                         text: "macOS asks first: System Settings → Privacy & Security → Input Monitoring → turn on Zrzur Voice.";
                         color: Theme.accent-text;
                         font-size: 11px;
@@ -1918,37 +1940,43 @@ export component OverlayWindow inherits Window {
         alignment: start;
         padding: keyed ? 0px : 6px * scale;
         spacing: 4px * scale;
+        // As in-game voice overlays look: the picture on its own (a green ring
+        // while speaking, nothing around it) and the name on a small dark
+        // label beside it. Everything else is see-through.
         for p in people: HorizontalLayout {
             alignment: corner == 1 || corner == 3 ? end : start;
-            Rectangle {
-                height: 28px * scale;
-                border-radius: self.height / 2;
-                background: #16171E;
-                HorizontalLayout {
-                    padding-left: 2px * scale;
-                    padding-right: 10px * scale;
-                    spacing: 6px * scale;
-                    Avatar {
-                        y: 0px;
-                        size: 22px * scale;
-                        gap: #16171E;
-                        initial: p.initial;
-                        tint: p.color;
-                        pic: p.pic;
-                        speaking: p.speaking;
+            spacing: 4px * scale;
+            Avatar {
+                size: 24px * scale;
+                gap: keyed ? key : #111218;
+                initial: p.initial;
+                tint: p.color;
+                pic: p.pic;
+                speaking: p.speaking;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 22px * scale;
+                    border-radius: 5px * scale;
+                    background: #0D0E16;
+                    HorizontalLayout {
+                        padding-left: 7px * scale;
+                        padding-right: 7px * scale;
+                        spacing: 5px * scale;
+                        Text {
+                            text: p.name;
+                            color: p.silenced ? #8B8D98 : p.speaking ? white : #DADCE8;
+                            font-size: 12px * scale;
+                            font-weight: p.speaking ? 600 : 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            max-width: 150px * scale;
+                        }
+                        if p.silenced: Icon { y: (22px * scale - self.height) / 2; commands: Icons.speaker-off; tint: #8B8D98; width: 12px * scale; height: 12px * scale; }
+                        if p.muted && !p.deafened: Icon { y: (22px * scale - self.height) / 2; commands: Icons.mic-off; tint: Theme.error; width: 12px * scale; height: 12px * scale; }
+                        if p.deafened: Icon { y: (22px * scale - self.height) / 2; commands: Icons.head-off; tint: Theme.error; width: 12px * scale; height: 12px * scale; }
                     }
-                    Text {
-                        text: p.name;
-                        color: p.silenced ? #8B8D98 : p.speaking ? white : #DADCE8;
-                        font-size: 12px * scale;
-                        font-weight: p.speaking ? 600 : 500;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        max-width: 150px * scale;
-                    }
-                    if p.silenced: Icon { y: (28px * scale - self.height) / 2; commands: Icons.speaker-off; tint: #8B8D98; width: 13px * scale; height: 13px * scale; }
-                    if p.muted && !p.deafened: Icon { y: (28px * scale - self.height) / 2; commands: Icons.mic-off; tint: Theme.error; width: 13px * scale; height: 13px * scale; }
-                    if p.deafened: Icon { y: (28px * scale - self.height) / 2; commands: Icons.head-off; tint: Theme.error; width: 13px * scale; height: 13px * scale; }
                 }
             }
         }

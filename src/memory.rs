@@ -13,6 +13,11 @@ pub fn trim() {
     log::debug!("memory: gave back {} KB", freed / 1024);
 }
 
+/// The sound is running (a call): its code and buffers must stay in memory,
+/// or each 10 ms block would wait for the page file (crackles, and Windows
+/// drops slow keyboard hooks: push-to-talk stops)
+pub static AUDIO_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(target_os = "windows")]
 pub fn trim() {
     #[link(name = "kernel32")]
@@ -24,8 +29,11 @@ pub fn trim() {
     }
     unsafe {
         HeapCompact(GetProcessHeap(), 0);
-        // pages come back from the page file only when used again
-        K32EmptyWorkingSet(GetCurrentProcess());
+        // pages come back from the page file only when used again: never
+        // during a call
+        if AUDIO_RUNNING.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            K32EmptyWorkingSet(GetCurrentProcess());
+        }
     }
 }
 
