@@ -34,6 +34,17 @@ pub struct Settings {
     pub silenced: HashSet<String>,
     /// Servers folded in the list
     pub collapsed: Vec<String>,
+    /// The overlay: over full-screen games while in a call
+    pub overlay: bool,
+    /// Over other windows too, not only full-screen ones
+    pub overlay_always: bool,
+    pub overlay_speaking_only: bool,
+    /// 0 top left, 1 top right, 2 bottom left, 3 bottom right
+    pub overlay_corner: u8,
+    /// 0 small, 1 medium, 2 large
+    pub overlay_size: u8,
+    /// 0.3..=1.0
+    pub overlay_opacity: f32,
 }
 
 impl Default for Settings {
@@ -54,6 +65,12 @@ impl Default for Settings {
             volumes: HashMap::new(),
             silenced: HashSet::new(),
             collapsed: Vec::new(),
+            overlay: true,
+            overlay_always: false,
+            overlay_speaking_only: false,
+            overlay_corner: 0,
+            overlay_size: 1,
+            overlay_opacity: 0.85,
         }
     }
 }
