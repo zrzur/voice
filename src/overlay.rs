@@ -63,7 +63,9 @@ impl Overlay {
         MAKING.with(|m| m.set(false));
         let ui = ui.ok()?;
         ui.global::<crate::Pictures>().set_list(pictures);
-        ui.set_keyed(cfg!(windows));
+        ui.set_keyed(cfg!(any(windows, target_os = "macos")));
+        #[cfg(target_os = "macos")]
+        ui.set_key(slint::Color::from_rgb_u8(0, 0, 0));
         let people = std::rc::Rc::new(VecModel::<Person>::default());
         ui.set_people(ModelRc::from(people.clone()));
         Some(Self {
@@ -343,6 +345,52 @@ mod native {
             let _: () = msg_send![win, setAlphaValue: opacity as f64];
             let _: () = msg_send![win, setHasShadow: false];
             let _: () = msg_send![win, setHidesOnDeactivate: false];
+            // only the pills: the black background becomes clear
+            let _: () = msg_send![win, setOpaque: false];
+            let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+            let _: () = msg_send![win, setBackgroundColor: clear];
+            let view: *mut AnyObject = msg_send![win, contentView];
+            if view.is_null() {
+                return;
+            }
+            let _: () = msg_send![view, setLayerUsesCoreImageFilters: true];
+            let layer: *mut AnyObject = msg_send![view, layer];
+            if let (false, Some(filter)) = (layer.is_null(), black_to_clear()) {
+                let filters: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: filter];
+                let _: () = msg_send![layer, setFilters: filters];
+            }
+        }
+    }
+
+    /// A colour cube that keeps every colour but black, which turns clear
+    /// (the renderer draws opaque pixels only)
+    fn black_to_clear() -> Option<*mut AnyObject> {
+        const N: usize = 32;
+        let mut cube = Vec::with_capacity(N * N * N * 4);
+        for b in 0..N {
+            for g in 0..N {
+                for r in 0..N {
+                    let a = if r + g + b == 0 { 0.0 } else { 1.0 };
+                    let step = |v: usize| v as f32 / (N - 1) as f32 * a;
+                    cube.extend_from_slice(&[step(r), step(g), step(b), a]);
+                }
+            }
+        }
+        unsafe {
+            let filter: *mut AnyObject =
+                msg_send![class!(CIFilter), filterWithName: key(c"CIColorCube")];
+            if filter.is_null() {
+                return None;
+            }
+            let size: *mut AnyObject = msg_send![class!(NSNumber), numberWithUnsignedLong: N];
+            let _: () = msg_send![filter, setValue: size, forKey: key(c"inputCubeDimension")];
+            let data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: cube.as_ptr() as *const std::ffi::c_void,
+                length: cube.len() * 4
+            ];
+            let _: () = msg_send![filter, setValue: data, forKey: key(c"inputCubeData")];
+            Some(filter)
         }
     }
 
@@ -428,6 +476,10 @@ mod native {
             types: *const std::ffi::c_char,
         ) -> Bool;
     }
+
+    // CIFilter for black_to_clear
+    #[link(name = "CoreImage", kind = "framework")]
+    extern "C" {}
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
