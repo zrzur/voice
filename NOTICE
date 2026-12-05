@@ -18,6 +18,9 @@ Main libraries (each keeps its own license; `cargo about` or
 - LiveKit Rust SDK and its WebRTC build, Apache License 2.0.
 - nnnoiseless (a Rust port of RNNoise), BSD 3-Clause License; RNNoise
   © Jean-Marc Valin, Xiph.Org Foundation.
+- deep-filter-rt, the inference of DeepFilterNet 3 with its model
+  (https://github.com/Rikorose/DeepFilterNet, © Hendrik Schröter), MIT
+  or Apache-2.0; it runs on tract (Sonos), MIT or Apache-2.0.
 - cpal, tokio, reqwest, rustls, tray-icon, keyring and the other crates in
   Cargo.lock, under MIT, Apache-2.0, BSD or ISC licenses.
 

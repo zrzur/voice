@@ -2,8 +2,8 @@
 //!
 //! The microphone is read with cpal, turned into 10 ms mono frames at
 //! 48 kHz, cleaned by WebRTC's audio processing (echo cancellation, noise
-//! suppression, automatic gain) and, if chosen, RNNoise, then handed to the
-//! call. Each person in the call has a small buffer; the speaker side mixes
+//! suppression, automatic gain) and, if chosen, RNNoise or DeepFilterNet 3
+//! (the "AI" level), then handed to the call. Each person in the call has a small buffer; the speaker side mixes
 //! them with their own volume, so per-person volume and deafen are exact.
 //! The mix is also given to the echo canceller as the far-end signal.
 //!
@@ -11,6 +11,8 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use livekit::webrtc::native::apm::AudioProcessingModule;
+use deep_filter_rt::tract::DfTract;
+use ndarray::Array2;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -44,6 +46,12 @@ pub struct Shared {
     pub ptt_open: AtomicBool,
     pub deafened: AtomicBool,
     pub rnnoise: AtomicBool,
+    /// The AI level: DeepFilterNet 3 cleans the voice (RNNoise still tells
+    /// the gate where the voice is). Until its model is loaded, RNNoise cleans.
+    pub deep: AtomicBool,
+    /// The loaded model, waiting for the microphone to take it
+    deep_model: Mutex<Option<Box<DfTract>>>,
+    deep_loading: AtomicBool,
     /// Voice gate: silence between words, using RNNoise's voice detection
     pub gate: AtomicBool,
     /// Settings test: play your own cleaned voice back to you
@@ -67,6 +75,9 @@ impl Shared {
             ptt_open: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             rnnoise: AtomicBool::new(false),
+            deep: AtomicBool::new(false),
+            deep_model: Mutex::new(None),
+            deep_loading: AtomicBool::new(false),
             gate: AtomicBool::new(false),
             loopback: AtomicBool::new(false),
             level: AtomicU32::new(0),
@@ -89,6 +100,32 @@ impl Shared {
 
     pub fn set_processing(&self, echo: bool, noise: bool, gain: bool) {
         *self.apm.lock() = Some(Apm(AudioProcessingModule::new(echo, gain, true, noise)));
+    }
+
+    /// Load DeepFilterNet's model in the background for the microphone, if
+    /// the AI level is on (the model is loaded only then, and freed with the
+    /// microphone).
+    pub fn load_deep(self: &Arc<Self>) {
+        if !self.deep.load(Ordering::Relaxed)
+            || self.deep_model.lock().is_some()
+            || self.deep_loading.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        let shared = self.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            match std::panic::catch_unwind(DfTract::default) {
+                Ok(model) => {
+                    log::info!("DeepFilterNet loaded in {} ms", started.elapsed().as_millis());
+                    if shared.deep.load(Ordering::Relaxed) {
+                        *shared.deep_model.lock() = Some(Box::new(model));
+                    }
+                }
+                Err(_) => log::warn!("DeepFilterNet could not load; RNNoise cleans instead"),
+            }
+            shared.deep_loading.store(false, Ordering::Relaxed);
+        });
     }
 
     /// Hear yourself as friends do (after every filter), or stop.
@@ -393,6 +430,11 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
     let mut denoised = [0f32; FRAME];
     let mut last_voice = Instant::now() - std::time::Duration::from_secs(10);
     let mut gate = Gate::new();
+    // DeepFilterNet, once loaded (in and out of one 10 ms frame, -1..1)
+    let mut deep: Option<Box<DfTract>> = None;
+    let mut noisy = Array2::<f32>::zeros((1, FRAME));
+    let mut enhanced = Array2::<f32>::zeros((1, FRAME));
+    shared.load_deep();
     let shared = shared.clone();
 
     let mut handle = move |data: &[f32]| {
@@ -406,14 +448,39 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
             if let Some(apm) = shared.apm.lock().as_mut() {
                 let _ = apm.0.process_stream(&mut frame, RATE as i32, 1);
             }
+            // the AI level: take the model once loaded, let it go when off
+            let ai = shared.deep.load(Ordering::Relaxed);
+            if ai && deep.is_none() {
+                if let Some(mut slot) = shared.deep_model.try_lock() {
+                    deep = slot.take();
+                }
+            } else if !ai && deep.is_some() {
+                deep = None;
+            }
             if shared.rnnoise.load(Ordering::Relaxed) {
+                let mut cleaned = false;
+                if let Some(df) = deep.as_mut() {
+                    for (d, s) in noisy.iter_mut().zip(frame.iter()) {
+                        *d = *s as f32 / 32768.0;
+                    }
+                    if df.process(noisy.view(), enhanced.view_mut()).is_ok() {
+                        for (o, s) in frame.iter_mut().zip(enhanced.iter()) {
+                            *o = (s * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                        }
+                        cleaned = true;
+                    }
+                }
                 let mut input = [0f32; FRAME];
                 for (i, s) in input.iter_mut().zip(frame.iter()) {
                     *i = *s as f32;
                 }
+                // RNNoise's voice score drives the gate; its sound is used
+                // only when DeepFilterNet did not clean the frame
                 let voice = denoise.process_frame(&mut denoised, &input);
-                for (o, s) in frame.iter_mut().zip(denoised.iter()) {
-                    *o = s.clamp(-32768.0, 32767.0) as i16;
+                if !cleaned {
+                    for (o, s) in frame.iter_mut().zip(denoised.iter()) {
+                        *o = s.clamp(-32768.0, 32767.0) as i16;
+                    }
                 }
                 if shared.gate.load(Ordering::Relaxed) {
                     gate.run(voice, &mut frame);
@@ -614,6 +681,58 @@ mod tests {
     /// Real sounds through RNNoise and the gate:
     /// ZRZUR_GATE_DIR=<folder with voice.wav, tink.wav, pop.wav (48 kHz mono 16-bit)>
     /// cargo test --release gate_on_real_sounds -- --ignored --nocapture
+    /// RNNoise against DeepFilterNet on real sounds: how much of each is
+    /// left, the time per 10 ms frame and the memory the model takes.
+    /// ZRZUR_GATE_DIR=<dir with voice/keys/mouse/fan.wav>
+    /// cargo test --release deep_on_real_sounds -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn deep_on_real_sounds() {
+        let Ok(dir) = std::env::var("ZRZUR_GATE_DIR") else { return };
+        let rss = || {
+            let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) / 1024
+        };
+        let before = rss();
+        let t = Instant::now();
+        let mut df = DfTract::default();
+        println!("model: loaded in {} ms, +{} MB memory, delay {} samples", t.elapsed().as_millis(), rss().saturating_sub(before), df.delay());
+        let energy = |x: &[f32]| x.iter().map(|s| s * s).sum::<f32>();
+        for name in ["voice", "keys", "mouse", "fan", "tink", "pop"] {
+            let bytes = std::fs::read(format!("{dir}/{name}.wav")).unwrap();
+            let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+            let samples: Vec<f32> = bytes[at..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+            let mut denoise = nnnoiseless::DenoiseState::new();
+            let (mut e_in, mut e_rn, mut e_df) = (0f32, 0f32, 0f32);
+            let (mut t_rn, mut t_df, mut worst) = (0u128, 0u128, 0u128);
+            let mut noisy = Array2::<f32>::zeros((1, FRAME));
+            let mut enh = Array2::<f32>::zeros((1, FRAME));
+            let mut out = [0f32; FRAME];
+            let frames = samples.len() / FRAME;
+            for chunk in samples.chunks_exact(FRAME) {
+                e_in += energy(chunk);
+                let input: Vec<f32> = chunk.iter().map(|s| s * 32768.0).collect();
+                let t = Instant::now();
+                denoise.process_frame(&mut out, &input);
+                t_rn += t.elapsed().as_micros();
+                e_rn += energy(&out.iter().map(|s| s / 32768.0).collect::<Vec<_>>());
+                noisy.iter_mut().zip(chunk).for_each(|(d, s)| *d = *s);
+                let t = Instant::now();
+                df.process(noisy.view(), enh.view_mut()).unwrap();
+                let took = t.elapsed().as_micros();
+                t_df += took;
+                worst = worst.max(took);
+                e_df += energy(enh.as_slice().unwrap());
+            }
+            let db = |e: f32| 10.0 * (e.max(1e-12) / e_in.max(1e-12)).log10();
+            println!(
+                "{name:6}: left after RNNoise {:6.1} dB, after DeepFilterNet {:6.1} dB | per frame RNNoise {} us, DeepFilterNet {} us (worst {} us)",
+                db(e_rn), db(e_df), t_rn / frames as u128, t_df / frames as u128, worst
+            );
+        }
+        println!("memory now: {} MB", rss());
+    }
+
     #[test]
     #[ignore]
     fn gate_on_real_sounds() {

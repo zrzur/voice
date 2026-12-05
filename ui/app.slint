@@ -1654,16 +1654,17 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         padding-top: 4px;
                         Segmented {
-                            options: ["Off", "Standard", "Strong"];
+                            options: ["Off", "Standard", "Strong", "AI"];
                             selected: high-quality ? 0 : isolation;
                             picked(i) => { isolation-picked(i); }
                         }
                         Text {
                             text: high-quality ? "Off while music quality is on."
+                                : isolation == 3 ? "The strongest: an AI model (DeepFilterNet 3) keeps only your voice, even while you type or the game is loud. Uses about 50 MB more memory in calls and adds 30 ms."
                                 : isolation == 2 ? "Only your voice gets through. Keys, mouse clicks, fans, the game and people around you are cut out between words."
                                 : isolation == 1 ? "Takes out steady noise: fans, hum and air."
                                 : "Your microphone as it is.";
-                            color: isolation == 2 && !high-quality ? Theme.live : Theme.muted;
+                            color: isolation >= 2 && !high-quality ? Theme.live : Theme.muted;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
