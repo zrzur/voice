@@ -1028,7 +1028,7 @@ export component AppWindow inherits Window {
     in-out property <int> input-index;
     in-out property <int> output-index;
     in-out property <bool> echo;
-    in property <int> isolation: 2;
+    in property <int> isolation: 1;
     // voice test in settings
     in property <bool> hearing-myself;
     in property <bool> voice-passing;
@@ -1669,9 +1669,9 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             text: high-quality ? "Off while music quality is on."
-                                : isolation == 3 ? "The strongest: an AI model (DeepFilterNet 3) keeps only your voice, even while you type or the game is loud. Uses about 50 MB more memory in calls and adds 30 ms."
-                                : isolation == 2 ? "Only your voice gets through. Keys, mouse clicks, fans, the game and people around you are cut out between words."
-                                : isolation == 1 ? "Takes out steady noise: fans, hum and air."
+                                : isolation == 3 ? "The strongest: an AI model (DeepFilterNet 3) keeps only your voice, even while you type or the game is loud. Uses about 50 MB more memory in calls and adds 60 ms."
+                                : isolation == 2 ? "Only your voice gets through. Keys, mouse clicks, fans, the game and people around you are cut out between words. Adds 30 ms."
+                                : isolation == 1 ? "Takes out steady noise: fans, hum and air. The same sound as the Zrzur app."
                                 : "Your microphone as it is.";
                             color: isolation >= 2 && !high-quality ? Theme.live : Theme.muted;
                             font-size: 11px;
@@ -1897,17 +1897,19 @@ export component AppWindow inherits Window {
 // Over games: who is in the call, small, in a corner of the screen. Clicks
 // go through to the game and it never takes the keyboard (overlay.rs).
 // Windows: the background is the one colour Windows makes see-through, so
-// only the pills show. macOS: one small panel, see-through as a whole.
+// only the pills show. macOS: a filter makes the black background clear.
 export component OverlayWindow inherits Window {
     in property <[Person]> people;
     // 0 top left, 1 top right, 2 bottom left, 3 bottom right
     in property <int> corner;
     in property <float> scale: 1;
     in property <bool> keyed;
+    // the colour the system leaves out: #010001 on Windows, black on macOS
+    in property <color> key: #010001;
     title: "Zrzur Voice overlay";
     no-frame: true;
     always-on-top: true;
-    background: keyed ? #010001 : #111218;
+    background: keyed ? key : #111218;
     width: 240px * scale;
     height: list.preferred-height;
     default-font-size: 12px;

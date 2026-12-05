@@ -75,6 +75,9 @@ enum Cmd {
     PickInput(usize),
     PickOutput(usize),
     Option(String, bool),
+    /// The overlay's corner or size
+    OverlayPick(String, i32),
+    OverlayOpacity(f32),
     /// Noise isolation 0 off, 1 standard, 2 strong, 3 AI
     Isolation(i32),
     /// Open a page of the Zrzur website in the browser

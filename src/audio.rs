@@ -219,16 +219,57 @@ impl Shared {
     }
 }
 
-/// Linear resampler, one channel. Good enough for speech, and nearly free.
+/// Sample rate conversion for microphones and speakers that do not run at
+/// 48 kHz (many headsets: 44.1 kHz, Bluetooth: 16 or 24 kHz). A windowed
+/// sinc (32 taps, Blackman) instead of a straight line between samples:
+/// no dull or rough sound, and nothing above the new rate folds back down
+/// into the voice. The filter is a table (512 steps between two samples,
+/// blended), so it costs little.
 struct Resampler {
+    /// input step per output sample
     step: f64,
+    /// where the next output sample is, in `buf`
     pos: f64,
-    last: f32,
+    /// the input not yet used up, after `HALF` samples of history
+    buf: Vec<f32>,
+    /// the filter for each of the `PHASES` positions between two samples
+    table: Vec<[f32; 2 * Self::HALF]>,
 }
 
 impl Resampler {
+    const HALF: usize = 16;
+    const PHASES: usize = 512;
+
     fn new(from: u32, to: u32) -> Self {
-        Self { step: from as f64 / to as f64, pos: 0.0, last: 0.0 }
+        let step = from as f64 / to as f64;
+        // lowering the rate: cut under the new half rate, with a margin
+        let cutoff = (1.0 / step).min(1.0) * 0.95;
+        let half = Self::HALF as f64;
+        // one row more: the last one is the first, a whole sample on
+        let table = (0..=Self::PHASES)
+            .map(|phase| {
+                let frac = phase as f64 / Self::PHASES as f64;
+                let mut row = [0f32; 2 * Self::HALF];
+                for (n, r) in row.iter_mut().enumerate() {
+                    *r = Self::tap(n as f64 - (half - 1.0) - frac, cutoff, half) as f32;
+                }
+                row
+            })
+            .collect();
+        // HALF samples of silence before the start: the first output needs them
+        Self { step, pos: half, buf: vec![0.0; Self::HALF], table }
+    }
+
+    /// The filter at `t` samples from the centre
+    fn tap(t: f64, cutoff: f64, half: f64) -> f64 {
+        if t.abs() >= half {
+            return 0.0;
+        }
+        let x = std::f64::consts::PI * t * cutoff;
+        let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+        let w = std::f64::consts::PI * (t / half);
+        let blackman = 0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
+        cutoff * sinc * blackman
     }
 
     /// Feed `input`; push the resampled samples into `out`.
@@ -237,20 +278,25 @@ impl Resampler {
             out.extend_from_slice(input);
             return;
         }
-        // positions are relative to `last` (index -1) and `input`
-        while self.pos < input.len() as f64 {
-            let i = self.pos.floor();
-            let frac = (self.pos - i) as f32;
-            let i = i as isize;
-            let a = if i == 0 { self.last } else { input[(i - 1) as usize] };
-            let b = input[i as usize];
-            out.push(a + (b - a) * frac);
+        self.buf.extend_from_slice(input);
+        let half = Self::HALF;
+        while self.pos + (half as f64) < self.buf.len() as f64 {
+            let i = self.pos.floor() as usize;
+            // between two rows of the table, by how far between them
+            let at = (self.pos - i as f64) * Self::PHASES as f64;
+            let row = (at as usize).min(Self::PHASES - 1);
+            let mix = (at - row as f64) as f32;
+            let (a, b) = (&self.table[row], &self.table[row + 1]);
+            let start = i + 1 - half;
+            let x = &self.buf[start..start + 2 * half];
+            let sum: f32 = (0..2 * half).map(|n| (a[n] + (b[n] - a[n]) * mix) * x[n]).sum();
+            out.push(sum);
             self.pos += self.step;
         }
-        self.pos -= input.len() as f64;
-        if let Some(l) = input.last() {
-            self.last = *l;
-        }
+        // keep the history the next samples need
+        let keep_from = (self.pos.floor() as usize).saturating_sub(half);
+        self.buf.drain(..keep_from);
+        self.pos -= keep_from as f64;
     }
 }
 
@@ -370,25 +416,43 @@ fn steady_config(supported: &cpal::SupportedStreamConfig) -> cpal::StreamConfig 
 /// stays open 350 ms after the last one so word ends and soft sounds are
 /// kept, then closes over 25 ms. Key presses, mouse clicks, fans and the
 /// game in the background are not voices, so friends do not hear them.
+///
+/// The sound goes out 30 ms late: the gate decides on what it has heard
+/// ahead, so it is already open when a word starts (without that, the
+/// first 30 ms of every word were cut: "ello" for "hello").
 struct Gate {
     gain: f32,
     hold: u32,
     /// the last frame's voice score: a click lasts one frame, a voice more
     last: f32,
     before_last: f32,
+    /// the frames heard but not yet let out (the look-ahead)
+    ahead: VecDeque<[i16; FRAME]>,
 }
 
 impl Gate {
     const OPEN_AT: f32 = 0.6;
-    const HOLD_FRAMES: u32 = 35;
+    /// frames of look-ahead: the 30 ms a voice must last before it opens
+    const AHEAD: usize = 3;
+    /// 350 ms after the last voice frame goes out
+    const HOLD_FRAMES: u32 = 35 + Self::AHEAD as u32;
     const ATTACK: f32 = 1.0 / (RATE as f32 * 0.005);
     const RELEASE: f32 = 1.0 / (RATE as f32 * 0.025);
 
     fn new() -> Self {
-        Self { gain: 0.0, hold: 0, last: 0.0, before_last: 0.0 }
+        let ahead = std::iter::repeat_n([0i16; FRAME], Self::AHEAD).collect();
+        Self { gain: 0.0, hold: 0, last: 0.0, before_last: 0.0, ahead }
     }
 
+    /// Take this frame in (with its voice score) and give back, in its
+    /// place, the one from 30 ms ago, gated.
     fn run(&mut self, voice: f32, frame: &mut [i16]) {
+        let mut heard = [0i16; FRAME];
+        heard.copy_from_slice(frame);
+        self.ahead.push_back(heard);
+        if let Some(out) = self.ahead.pop_front() {
+            frame.copy_from_slice(&out);
+        }
         // open on three voice frames in a row (30 ms), or at once while it is
         // already open (the end of a word) or on a sure voice
         let sure = voice >= 0.97;
@@ -416,6 +480,77 @@ impl Gate {
     }
 }
 
+/// What happens to each 10 ms of your microphone before it is sent:
+/// WebRTC's processing (echo, noise, gain), then at "Strong" RNNoise and
+/// the gate, at "AI" DeepFilterNet. The same code runs in the app and in
+/// the sound tests.
+pub(crate) struct MicChain {
+    denoise: Box<nnnoiseless::DenoiseState<'static>>,
+    denoised: [f32; FRAME],
+    gate: Gate,
+    // DeepFilterNet, once loaded (in and out of one 10 ms frame, -1..1)
+    deep: Option<Box<DfTract>>,
+    noisy: Array2<f32>,
+    enhanced: Array2<f32>,
+}
+
+impl MicChain {
+    pub(crate) fn new() -> Self {
+        Self {
+            denoise: nnnoiseless::DenoiseState::new(),
+            denoised: [0f32; FRAME],
+            gate: Gate::new(),
+            deep: None,
+            noisy: Array2::<f32>::zeros((1, FRAME)),
+            enhanced: Array2::<f32>::zeros((1, FRAME)),
+        }
+    }
+
+    pub(crate) fn clean(&mut self, shared: &Shared, frame: &mut [i16]) {
+        if let Some(apm) = shared.apm.lock().as_mut() {
+            let _ = apm.0.process_stream(frame, RATE as i32, 1);
+        }
+        // the AI level: take the model once loaded, let it go when off
+        let ai = shared.deep.load(Ordering::Relaxed);
+        if ai && self.deep.is_none() {
+            if let Some(mut slot) = shared.deep_model.try_lock() {
+                self.deep = slot.take();
+            }
+        } else if !ai && self.deep.is_some() {
+            self.deep = None;
+        }
+        if shared.rnnoise.load(Ordering::Relaxed) {
+            let mut cleaned = false;
+            if let Some(df) = self.deep.as_mut() {
+                for (d, s) in self.noisy.iter_mut().zip(frame.iter()) {
+                    *d = *s as f32 / 32768.0;
+                }
+                if df.process(self.noisy.view(), self.enhanced.view_mut()).is_ok() {
+                    for (o, s) in frame.iter_mut().zip(self.enhanced.iter()) {
+                        *o = (s * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                    }
+                    cleaned = true;
+                }
+            }
+            let mut input = [0f32; FRAME];
+            for (i, s) in input.iter_mut().zip(frame.iter()) {
+                *i = *s as f32;
+            }
+            // RNNoise's voice score drives the gate; its sound is used
+            // only when DeepFilterNet did not clean the frame
+            let voice = self.denoise.process_frame(&mut self.denoised, &input);
+            if !cleaned {
+                for (o, s) in frame.iter_mut().zip(self.denoised.iter()) {
+                    *o = s.clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+            if shared.gate.load(Ordering::Relaxed) {
+                self.gate.run(voice, frame);
+            }
+        }
+    }
+}
+
 fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) -> anyhow::Result<cpal::Stream> {
     let device = find_device(true, name).ok_or_else(|| anyhow::anyhow!("no microphone"))?;
     let supported = best_config(&device, true)?;
@@ -426,14 +561,8 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
     let mut resampler = Resampler::new(config.sample_rate, RATE);
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut pending: Vec<f32> = Vec::with_capacity(4096);
-    let mut denoise = nnnoiseless::DenoiseState::new();
-    let mut denoised = [0f32; FRAME];
     let mut last_voice = Instant::now() - std::time::Duration::from_secs(10);
-    let mut gate = Gate::new();
-    // DeepFilterNet, once loaded (in and out of one 10 ms frame, -1..1)
-    let mut deep: Option<Box<DfTract>> = None;
-    let mut noisy = Array2::<f32>::zeros((1, FRAME));
-    let mut enhanced = Array2::<f32>::zeros((1, FRAME));
+    let mut chain = MicChain::new();
     shared.load_deep();
     let shared = shared.clone();
 
@@ -445,47 +574,7 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
         resampler.run(&mono, &mut pending);
         while pending.len() >= FRAME {
             let mut frame: Vec<i16> = pending.drain(..FRAME).map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
-            if let Some(apm) = shared.apm.lock().as_mut() {
-                let _ = apm.0.process_stream(&mut frame, RATE as i32, 1);
-            }
-            // the AI level: take the model once loaded, let it go when off
-            let ai = shared.deep.load(Ordering::Relaxed);
-            if ai && deep.is_none() {
-                if let Some(mut slot) = shared.deep_model.try_lock() {
-                    deep = slot.take();
-                }
-            } else if !ai && deep.is_some() {
-                deep = None;
-            }
-            if shared.rnnoise.load(Ordering::Relaxed) {
-                let mut cleaned = false;
-                if let Some(df) = deep.as_mut() {
-                    for (d, s) in noisy.iter_mut().zip(frame.iter()) {
-                        *d = *s as f32 / 32768.0;
-                    }
-                    if df.process(noisy.view(), enhanced.view_mut()).is_ok() {
-                        for (o, s) in frame.iter_mut().zip(enhanced.iter()) {
-                            *o = (s * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                        }
-                        cleaned = true;
-                    }
-                }
-                let mut input = [0f32; FRAME];
-                for (i, s) in input.iter_mut().zip(frame.iter()) {
-                    *i = *s as f32;
-                }
-                // RNNoise's voice score drives the gate; its sound is used
-                // only when DeepFilterNet did not clean the frame
-                let voice = denoise.process_frame(&mut denoised, &input);
-                if !cleaned {
-                    for (o, s) in frame.iter_mut().zip(denoised.iter()) {
-                        *o = s.clamp(-32768.0, 32767.0) as i16;
-                    }
-                }
-                if shared.gate.load(Ordering::Relaxed) {
-                    gate.run(voice, &mut frame);
-                }
-            }
+            chain.clean(&shared, &mut frame);
             // your own microphone volume (Settings), after the cleaning
             let gain = f32::from_bits(shared.mic_gain.load(Ordering::Relaxed));
             if gain != 1.0 {
@@ -609,10 +698,46 @@ mod tests {
         for _ in 0..100 {
             r.run(&[0.5f32; 441], &mut out);
         }
-        // 1 s in, about 1 s out
-        assert!((out.len() as i64 - 48_000).abs() <= 2, "{}", out.len());
-        // the first two samples fade in from the silence before the start
-        assert!(out.iter().skip(2).all(|s| (*s - 0.5).abs() < 1e-6));
+        // 1 s in, about 1 s out (less the 16 samples it waits for)
+        assert!((out.len() as i64 - 48_000).abs() <= 20, "{}", out.len());
+        // after the fade in from the silence before the start, the level is kept
+        assert!(out.iter().skip(40).all(|s| (*s - 0.5).abs() < 2e-3));
+    }
+
+    /// A tone, converted in pieces of odd sizes, against the true tone at
+    /// the new rate: how far off the samples are, in dB under the tone
+    fn resampled_error(from: u32, to: u32, hz: f64) -> f64 {
+        let tone = |i: usize, rate: u32| (0.5 * (2.0 * std::f64::consts::PI * hz * i as f64 / rate as f64).sin()) as f32;
+        let input: Vec<f32> = (0..from as usize).map(|i| tone(i, from)).collect();
+        let mut r = Resampler::new(from, to);
+        let mut out = Vec::new();
+        for piece in input.chunks(333) {
+            r.run(piece, &mut out);
+        }
+        let range = 200..out.len() - 200;
+        let err: f64 = range.clone().map(|n| (out[n] - tone(n, to)) as f64).map(|e| e * e).sum::<f64>() / range.len() as f64;
+        10.0 * (err / 0.125).log10()
+    }
+
+    #[test]
+    fn resampler_is_clean() {
+        // a headset at 44.1 kHz and a Bluetooth one at 16 kHz: voice tones
+        // come out within -60 dB (a straight line between samples: -36 dB
+        // at 3 kHz, -19 dB at 8 kHz or from 16 kHz)
+        for (from, hz) in [(44_100, 1000.0), (44_100, 3000.0), (44_100, 8000.0), (16_000, 3000.0)] {
+            let db = resampled_error(from, 48_000, hz);
+            assert!(db < -60.0, "{from} Hz, {hz} Hz tone: {db:.1} dB");
+        }
+        // speakers at 44.1 kHz
+        assert!(resampled_error(48_000, 44_100, 3000.0) < -60.0);
+        // lowering the rate: a 40 kHz tone from a 96 kHz microphone does not
+        // fold down into the voice
+        let mut r = Resampler::new(96_000, 48_000);
+        let input: Vec<f32> = (0..96_000).map(|i| (0.5 * (2.0 * std::f64::consts::PI * 40_000.0 * i as f64 / 96_000.0).sin()) as f32).collect();
+        let mut out = Vec::new();
+        r.run(&input, &mut out);
+        let rms = (out[200..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 200) as f32).sqrt();
+        assert!(20.0 * (rms / 0.3536).log10() < -40.0, "{rms}");
     }
 
     #[test]
@@ -641,41 +766,192 @@ mod tests {
 
     #[test]
     fn gate_cuts_noise_and_keeps_voice() {
+        // (voice score, sample) for each 10 ms in; what comes out 30 ms later
+        let mut frames: Vec<(f32, i16)> = Vec::new();
+        frames.extend([(0.05, 8000); 5]); // a key press, no voice
+        frames.push((0.9, 8000)); // one click that looks like a voice
+        frames.extend([(0.1, 100); 9]); // quiet
+        let onset = frames.len();
+        frames.extend([(0.95, 8000); 10]); // a word
+        let last_voice = frames.len() - 1;
+        frames.extend([(0.1, 8000); 60]); // its soft end, then noise
         let mut gate = Gate::new();
-        // a key press, no voice: silent
-        let mut f = [8000i16; FRAME];
-        gate.run(0.05, &mut f);
-        assert!(f.iter().all(|s| *s == 0));
-        // one click that looks like a voice for 10 ms: still silent
-        let mut f = [8000i16; FRAME];
-        gate.run(0.9, &mut f);
-        assert!(f.iter().all(|s| *s == 0));
-        let mut f = [8000i16; FRAME];
-        gate.run(0.1, &mut f);
-        assert!(f.iter().all(|s| *s == 0));
-        // a voice (30 ms of it): opens within 5 ms of the third frame
-        for _ in 0..3 {
-            let mut f = [8000i16; FRAME];
-            gate.run(0.95, &mut f);
-            if gate.hold > 0 {
-                assert_eq!(f[FRAME - 1], 8000);
-            }
+        let out: Vec<[i16; FRAME]> = frames
+            .iter()
+            .map(|(voice, v)| {
+                let mut f = [*v; FRAME];
+                gate.run(*voice, &mut f);
+                f
+            })
+            .collect();
+        let at = |input: usize| out[input + Gate::AHEAD];
+        // the key press and the click: silent
+        for i in 0..onset {
+            assert!(at(i).iter().all(|s| *s < 200), "frame {i}");
         }
-        assert!(gate.hold > 0);
-        // the end of a word (low voice score) is kept for 350 ms
-        for _ in 0..30 {
-            let mut f = [8000i16; FRAME];
-            gate.run(0.1, &mut f);
-            assert!(f.iter().all(|s| *s == 8000));
+        // the word comes out whole, from its very first frame
+        for i in onset..=last_voice {
+            assert!(at(i).iter().all(|s| *s == 8000), "frame {i}");
+        }
+        // the end of the word is kept for 350 ms
+        for i in last_voice + 1..=last_voice + 34 {
+            assert!(at(i).iter().all(|s| *s == 8000), "frame {i}");
         }
         // then it closes
-        for _ in 0..10 {
-            let mut f = [8000i16; FRAME];
-            gate.run(0.1, &mut f);
+        assert!(at(last_voice + 40).iter().all(|s| *s == 0));
+    }
+
+    fn read_wav(path: &str) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        bytes[at..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+    }
+
+    fn write_wav(path: &str, samples: &[f32]) {
+        let data: Vec<u8> = samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&RATE.to_le_bytes());
+        out.extend_from_slice(&(RATE * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// One RBJ biquad, low or high pass at `f` Hz
+    fn biquad(x: &[f32], f: f32, high: bool) -> Vec<f32> {
+        let w = 2.0 * std::f32::consts::PI * f / RATE as f32;
+        let (c, a) = (w.cos(), w.sin() * std::f32::consts::FRAC_1_SQRT_2);
+        let (b0, b1, b2) = if high { ((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0) } else { ((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0) };
+        let (a0, a1, a2) = (1.0 + a, -2.0 * c, 1.0 - a);
+        let (mut x1, mut x2, mut y1, mut y2) = (0f32, 0f32, 0f32, 0f32);
+        x.iter()
+            .map(|&v| {
+                let y = (b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+                (x2, x1, y2, y1) = (x1, v, y1, y);
+                y
+            })
+            .collect()
+    }
+
+    fn frame_energy(x: &[f32]) -> Vec<f32> {
+        x.chunks(FRAME).map(|c| c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).collect()
+    }
+
+    /// The whole microphone chain at each isolation level, on speech
+    /// (clean and with a fan and keys behind it): how many word starts are
+    /// cut, how much duller the voice gets and how much noise is left.
+    /// Writes what each level sends, to listen to.
+    /// ZRZUR_SPEECH_DIR=<dir with speech *.wav, fan.wav, keys.wav (48 kHz mono 16-bit)>
+    /// cargo test --release chain_quality -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn chain_quality() {
+        let Ok(dir) = std::env::var("ZRZUR_SPEECH_DIR") else { return };
+        let fan = read_wav(&format!("{dir}/fan.wav"));
+        let keys = read_wav(&format!("{dir}/keys.wav"));
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".wav") && !["fan.wav", "keys.wav"].contains(&n.as_str()) && !n.contains('_'))
+            .collect();
+        names.sort();
+        let model = DfTract::default();
+        drop(model);
+        for name in names {
+            let clean = read_wav(&format!("{dir}/{name}"));
+            // a second of silence first, like the start of a call
+            let mut speech = vec![0f32; RATE as usize];
+            speech.extend_from_slice(&clean);
+            speech.extend(std::iter::repeat_n(0f32, RATE as usize / 2));
+            // the same speech with a fan 20 dB under the voice and keys
+            let level = |x: &[f32]| (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt();
+            let (vl, fl) = (level(&clean), level(&fan).max(1e-6));
+            let noisy: Vec<f32> = speech
+                .iter()
+                .enumerate()
+                .map(|(i, s)| s + fan[i % fan.len()] * vl / fl * 0.1 + keys[i % keys.len()] * 0.5)
+                .collect();
+            println!("\n{name}");
+            for (label, isolation) in [("off", 0u8), ("standard", 1), ("strong", 2), ("ai", 3)] {
+                for (kind, input) in [("clean", &speech), ("noisy", &noisy)] {
+                    let shared = Shared::new();
+                    shared.set_processing(true, (1..=2).contains(&isolation), true);
+                    shared.rnnoise.store(isolation >= 2, Ordering::Relaxed);
+                    shared.gate.store(isolation >= 2, Ordering::Relaxed);
+                    shared.deep.store(isolation >= 3, Ordering::Relaxed);
+                    if isolation >= 3 {
+                        *shared.deep_model.lock() = Some(Box::new(DfTract::default()));
+                    }
+                    let mut chain = MicChain::new();
+                    let mut out = Vec::with_capacity(input.len());
+                    for chunk in input.chunks_exact(FRAME) {
+                        let mut frame: Vec<i16> = chunk.iter().map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
+                        chain.clean(&shared, &mut frame);
+                        out.extend(frame.iter().map(|s| *s as f32 / 32768.0));
+                    }
+                    write_wav(&format!("{dir}/{}_{label}_{kind}.wav", name.trim_end_matches(".wav")), &out);
+                    // line the output up with the speech (DeepFilterNet and
+                    // the gate's look-ahead delay it by whole frames)
+                    let (re, oe) = (frame_energy(&speech), frame_energy(&out));
+                    let lag = (0..8)
+                        .max_by(|a, b| {
+                            let c = |l: usize| re.iter().zip(oe.iter().skip(l)).map(|(r, o)| (r * o).sqrt()).sum::<f32>();
+                            c(*a).total_cmp(&c(*b))
+                        })
+                        .unwrap();
+                    let oe: Vec<f32> = oe.iter().skip(lag).copied().chain(std::iter::repeat_n(0.0, lag)).collect();
+                    let peak = re.iter().cloned().fold(0f32, f32::max);
+                    let voiced: Vec<bool> = re.iter().map(|e| *e > peak * 1e-3).collect();
+                    let avg = |e: &[f32], want: bool| {
+                        let v: Vec<f32> = e.iter().zip(&voiced).filter(|(_, v)| **v == want).map(|(e, _)| *e).collect();
+                        v.iter().sum::<f32>() / v.len().max(1) as f32
+                    };
+                    let (r_speech, o_speech) = (avg(&re, true), avg(&oe, true));
+                    // word starts: speech after 150 ms without; the first 50 ms
+                    let mut starts = 0;
+                    let mut cut = 0;
+                    let mut lost_db = 0f32;
+                    for i in 15..voiced.len().saturating_sub(5) {
+                        if voiced[i] && voiced[i - 15..i].iter().all(|v| !v) {
+                            starts += 1;
+                            let r = re[i..i + 5].iter().sum::<f32>() / r_speech;
+                            let o = oe[i..i + 5].iter().sum::<f32>() / o_speech.max(1e-12);
+                            let db = 10.0 * (o.max(1e-9) / r.max(1e-9)).log10();
+                            lost_db += db.min(0.0);
+                            if db < -6.0 {
+                                cut += 1;
+                            }
+                        }
+                    }
+                    // brightness: energy over 3 kHz against under 1 kHz,
+                    // in speech, compared with the speech itself
+                    let ratio = |x: &[f32]| {
+                        let (h, l) = (frame_energy(&biquad(x, 3000.0, true)), frame_energy(&biquad(x, 1000.0, false)));
+                        let hs: f32 = h.iter().zip(&voiced).filter(|(_, v)| **v).map(|(e, _)| *e).sum();
+                        let ls: f32 = l.iter().zip(&voiced).filter(|(_, v)| **v).map(|(e, _)| *e).sum();
+                        hs / ls.max(1e-12)
+                    };
+                    let aligned: Vec<f32> = out.iter().skip(lag * FRAME).copied().collect();
+                    let bright = 10.0 * (ratio(&aligned) / ratio(&speech)).log10();
+                    let noise = 10.0 * (avg(&oe, false).max(1e-12) / o_speech.max(1e-12)).log10();
+                    let gain = 10.0 * (o_speech.max(1e-12) / r_speech).log10();
+                    println!(
+                        "  {label:8} {kind}: word starts cut {cut}/{starts} (avg {:5.1} dB) | highs {bright:+5.1} dB | between words {noise:6.1} dB | level {gain:+5.1} dB | delay {} ms",
+                        lost_db / starts.max(1) as f32,
+                        lag * 10
+                    );
+                }
+            }
         }
-        let mut f = [8000i16; FRAME];
-        gate.run(0.1, &mut f);
-        assert!(f.iter().all(|s| *s == 0));
     }
 
     /// Real sounds through RNNoise and the gate:

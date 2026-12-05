@@ -57,9 +57,15 @@ pub struct Overlay {
 
 impl Overlay {
     pub fn new(pictures: ModelRc<slint::Image>) -> Option<Self> {
-        let ui = OverlayWindow::new().map_err(|e| log::warn!("overlay: {e}")).ok()?;
+        // the window hook runs inside new(), before the title is set
+        MAKING.with(|m| m.set(true));
+        let ui = OverlayWindow::new().map_err(|e| log::warn!("overlay: {e}"));
+        MAKING.with(|m| m.set(false));
+        let ui = ui.ok()?;
         ui.global::<crate::Pictures>().set_list(pictures);
-        ui.set_keyed(cfg!(windows));
+        ui.set_keyed(cfg!(any(windows, target_os = "macos")));
+        #[cfg(target_os = "macos")]
+        ui.set_key(slint::Color::from_rgb_u8(0, 0, 0));
         let people = std::rc::Rc::new(VecModel::<Person>::default());
         ui.set_people(ModelRc::from(people.clone()));
         Some(Self {
@@ -143,6 +149,8 @@ impl Overlay {
         if !self.created {
             // the first show makes the native window (not focused, not in
             // the taskbar: see the window hook in main.rs)
+            #[cfg(target_os = "macos")]
+            native::allow_over_full_screen();
             if let Err(e) = self.ui.show() {
                 log::warn!("overlay: {e}");
                 return;
@@ -201,13 +209,18 @@ thread_local! {
     pub static OVERLAY: std::cell::RefCell<Option<Overlay>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// The overlay window is being made: for the window hook
+    static MAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Only for the overlay window: made without focus and kept out of the
 /// taskbar from the start (the window hook in main.rs)
 pub fn attributes(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-    if attrs.title != TITLE {
+    if !MAKING.with(|m| m.get()) {
         return attrs;
     }
-    let attrs = attrs.with_active(false).with_resizable(false);
+    let attrs = attrs.with_title(TITLE).with_active(false).with_resizable(false);
     #[cfg(windows)]
     let attrs = {
         use winit::platform::windows::WindowAttributesExtWindows;
@@ -305,8 +318,8 @@ mod native {
 #[cfg(target_os = "macos")]
 mod native {
     use super::{winit, Front};
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
+    use objc2::{class, msg_send, sel};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     fn ns_window(w: &winit::window::Window) -> Option<*mut AnyObject> {
@@ -332,6 +345,52 @@ mod native {
             let _: () = msg_send![win, setAlphaValue: opacity as f64];
             let _: () = msg_send![win, setHasShadow: false];
             let _: () = msg_send![win, setHidesOnDeactivate: false];
+            // only the pills: the black background becomes clear
+            let _: () = msg_send![win, setOpaque: false];
+            let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+            let _: () = msg_send![win, setBackgroundColor: clear];
+            let view: *mut AnyObject = msg_send![win, contentView];
+            if view.is_null() {
+                return;
+            }
+            let _: () = msg_send![view, setLayerUsesCoreImageFilters: true];
+            let layer: *mut AnyObject = msg_send![view, layer];
+            if let (false, Some(filter)) = (layer.is_null(), black_to_clear()) {
+                let filters: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: filter];
+                let _: () = msg_send![layer, setFilters: filters];
+            }
+        }
+    }
+
+    /// A colour cube that keeps every colour but black, which turns clear
+    /// (the renderer draws opaque pixels only)
+    fn black_to_clear() -> Option<*mut AnyObject> {
+        const N: usize = 32;
+        let mut cube = Vec::with_capacity(N * N * N * 4);
+        for b in 0..N {
+            for g in 0..N {
+                for r in 0..N {
+                    let a = if r + g + b == 0 { 0.0 } else { 1.0 };
+                    let step = |v: usize| v as f32 / (N - 1) as f32 * a;
+                    cube.extend_from_slice(&[step(r), step(g), step(b), a]);
+                }
+            }
+        }
+        unsafe {
+            let filter: *mut AnyObject =
+                msg_send![class!(CIFilter), filterWithName: key(c"CIColorCube")];
+            if filter.is_null() {
+                return None;
+            }
+            let size: *mut AnyObject = msg_send![class!(NSNumber), numberWithUnsignedLong: N];
+            let _: () = msg_send![filter, setValue: size, forKey: key(c"inputCubeDimension")];
+            let data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: cube.as_ptr() as *const std::ffi::c_void,
+                length: cube.len() * 4
+            ];
+            let _: () = msg_send![filter, setValue: data, forKey: key(c"inputCubeData")];
+            Some(filter)
         }
     }
 
@@ -358,12 +417,152 @@ mod native {
             if pid as u32 == std::process::id() {
                 return Front { ours: true, ..Default::default() };
             }
-            // the app in front hides the menu bar: a full-screen game or a
-            // full-screen window (FullScreen, HideMenuBar, AutoHideMenuBar)
-            let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let options: usize = msg_send![nsapp, currentSystemPresentationOptions];
-            let full_screen = options & ((1 << 10) | (1 << 3) | (1 << 2)) != 0;
-            Front { full_screen, ours: false, area: None }
+            // a full-screen game or app: its front window covers a whole
+            // screen (native full screen, or a borderless full-screen window)
+            Front { full_screen: covers_a_screen(pid), ours: false, area: None }
+        }
+    }
+
+    /// macOS shows only panels that do not activate their app over another
+    /// app's full-screen desktop (a game). winit makes plain windows, so its
+    /// window class answers "non-activating panel" for the overlay alone,
+    /// before the overlay window is made and first shown.
+    pub fn allow_over_full_screen() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if DONE.load(Ordering::Relaxed) {
+            return;
+        }
+        unsafe {
+            // made by winit with the app's first window
+            let Some(class) = AnyClass::get("WinitWindow") else {
+                log::warn!("overlay: no WinitWindow class yet");
+                return;
+            };
+            DONE.store(true, Ordering::Relaxed);
+            #[cfg(target_arch = "aarch64")]
+            let types = c"B@:";
+            #[cfg(not(target_arch = "aarch64"))]
+            let types = c"c@:";
+            let added = class_addMethod(
+                class,
+                sel!(_isNonactivatingPanel),
+                is_overlay as *const std::ffi::c_void,
+                types.as_ptr(),
+            );
+            if added.is_false() {
+                log::warn!("overlay: could not mark the overlay as a panel");
+            }
+        }
+    }
+
+    extern "C" fn is_overlay(this: *mut AnyObject, _cmd: Sel) -> Bool {
+        unsafe {
+            let title: *mut AnyObject = msg_send![this, title];
+            if title.is_null() {
+                return Bool::NO;
+            }
+            let text: *const std::ffi::c_char = msg_send![title, UTF8String];
+            let yes = !text.is_null() && std::ffi::CStr::from_ptr(text).to_bytes() == super::TITLE.as_bytes();
+            Bool::new(yes)
+        }
+    }
+
+    extern "C" {
+        fn class_addMethod(
+            class: &AnyClass,
+            name: Sel,
+            imp: *const std::ffi::c_void,
+            types: *const std::ffi::c_char,
+        ) -> Bool;
+    }
+
+    // CIFilter for black_to_clear
+    #[link(name = "CoreImage", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *mut AnyObject;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *mut AnyObject);
+    }
+
+    unsafe fn key(name: &std::ffi::CStr) -> *mut AnyObject {
+        msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()]
+    }
+
+    unsafe fn number(dict: *mut AnyObject, name: &std::ffi::CStr) -> Option<f64> {
+        let value: *mut AnyObject = msg_send![dict, objectForKey: key(name)];
+        (!value.is_null()).then(|| msg_send![value, doubleValue])
+    }
+
+    /// Whether a window of `pid` fills one of the screens.
+    fn covers_a_screen(pid: i32) -> bool {
+        unsafe {
+            let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+            let n: usize = msg_send![screens, count];
+            let frames: Vec<objc2_frame::Rect> = (0..n)
+                .map(|i| {
+                    let s: *mut AnyObject = msg_send![screens, objectAtIndex: i];
+                    msg_send![s, frame]
+                })
+                .collect();
+            // on screen only, without the desktop
+            let list = CGWindowListCopyWindowInfo((1 << 0) | (1 << 4), 0);
+            if list.is_null() {
+                return false;
+            }
+            let count: usize = msg_send![list, count];
+            let mut covers = false;
+            for i in 0..count {
+                let w: *mut AnyObject = msg_send![list, objectAtIndex: i];
+                if number(w, c"kCGWindowOwnerPID") != Some(pid as f64)
+                    || number(w, c"kCGWindowLayer") != Some(0.0)
+                {
+                    continue;
+                }
+                let b: *mut AnyObject = msg_send![w, objectForKey: key(c"kCGWindowBounds")];
+                if b.is_null() {
+                    continue;
+                }
+                let (x, width, height) = (
+                    number(b, c"X").unwrap_or(-1.0),
+                    number(b, c"Width").unwrap_or(0.0),
+                    number(b, c"Height").unwrap_or(0.0),
+                );
+                if frames.iter().any(|f| {
+                    (f.x - x).abs() < 1.0 && (f.w - width).abs() < 1.0 && (f.h - height).abs() < 1.0
+                }) {
+                    covers = true;
+                    break;
+                }
+            }
+            CFRelease(list);
+            covers
+        }
+    }
+
+    mod objc2_frame {
+        use objc2::encode::{Encode, Encoding};
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct Rect {
+            pub x: f64,
+            pub y: f64,
+            pub w: f64,
+            pub h: f64,
+        }
+        unsafe impl Encode for Rect {
+            const ENCODING: Encoding = Encoding::Struct(
+                "CGRect",
+                &[
+                    Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]),
+                    Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]),
+                ],
+            );
         }
     }
 }
