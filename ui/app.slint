@@ -1040,6 +1040,15 @@ export component AppWindow inherits Window {
     in-out property <bool> high-quality;
     in-out property <bool> ptt-mode;
     in-out property <bool> start-minimised;
+    // over games
+    in-out property <bool> overlay-on;
+    in-out property <bool> overlay-speaking-only;
+    in-out property <bool> overlay-always;
+    in property <int> overlay-corner;
+    in property <int> overlay-size;
+    in property <float> overlay-opacity: 0.85;
+    callback overlay-pick(string, int);
+    callback overlay-opacity-changed(float);
     in-out property <bool> open-at-login;
     in property <float> mic-volume: 1;
     in property <float> speaker-volume: 1;
@@ -1764,6 +1773,67 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                SectionTitle { text: "OVERLAY"; }
+                Card {
+                    Toggle {
+                        text: "Show over games";
+                        hint: "Who's in the call, in a corner over full-screen games. Clicks go to the game.";
+                        checked <=> overlay-on;
+                        toggled(v) => { option("overlay", v); }
+                    }
+                    if overlay-on: Divider {}
+                    if overlay-on: Toggle {
+                        text: "Only who's talking";
+                        checked <=> overlay-speaking-only;
+                        toggled(v) => { option("overlay-speaking-only", v); }
+                    }
+                    if overlay-on: Divider {}
+                    if overlay-on: Toggle {
+                        text: "Outside games too";
+                        hint: "Also over other windows while you're in a call.";
+                        checked <=> overlay-always;
+                        toggled(v) => { option("overlay-always", v); }
+                    }
+                    if overlay-on: Divider {}
+                    if overlay-on: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "Corner"; color: Theme.ink; font-size: 13px; }
+                        Segmented {
+                            options: ["Top left", "Top right", "Bottom left", "Bottom right"];
+                            selected: overlay-corner;
+                            picked(i) => { overlay-pick("corner", i); }
+                        }
+                    }
+                    if overlay-on: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "Size"; color: Theme.ink; font-size: 13px; }
+                        Segmented {
+                            options: ["Small", "Medium", "Large"];
+                            selected: overlay-size;
+                            picked(i) => { overlay-pick("size", i); }
+                        }
+                    }
+                    if overlay-on: HorizontalLayout {
+                        spacing: 10px;
+                        height: 30px;
+                        Text { text: "See-through"; color: Theme.ink; font-size: 13px; vertical-alignment: center; }
+                        VolumeSlider {
+                            y: 3px;
+                            // 30 % .. 100 % on the slider's 0..2
+                            value: (overlay-opacity - 0.3) / 0.35;
+                            changed(v) => { overlay-opacity-changed(0.3 + v * 0.35); }
+                        }
+                        Text {
+                            width: 36px;
+                            text: round(overlay-opacity * 100) + "%";
+                            color: Theme.sec;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
+                }
+
                 SectionTitle { text: "APP"; }
                 Card {
                     Toggle {
@@ -1818,6 +1888,65 @@ export component AppWindow inherits Window {
                     color: Theme.muted;
                     font-size: 11px;
                     horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// Over games: who is in the call, small, in a corner of the screen. Clicks
+// go through to the game and it never takes the keyboard (overlay.rs).
+// Windows: the background is the one colour Windows makes see-through, so
+// only the pills show. macOS: one small panel, see-through as a whole.
+export component OverlayWindow inherits Window {
+    in property <[Person]> people;
+    // 0 top left, 1 top right, 2 bottom left, 3 bottom right
+    in property <int> corner;
+    in property <float> scale: 1;
+    in property <bool> keyed;
+    title: "Zrzur Voice overlay";
+    no-frame: true;
+    always-on-top: true;
+    background: keyed ? #010001 : #111218;
+    width: 240px * scale;
+    height: list.preferred-height;
+    default-font-size: 12px;
+
+    list := VerticalLayout {
+        alignment: start;
+        padding: keyed ? 0px : 6px * scale;
+        spacing: 4px * scale;
+        for p in people: HorizontalLayout {
+            alignment: corner == 1 || corner == 3 ? end : start;
+            Rectangle {
+                height: 28px * scale;
+                border-radius: self.height / 2;
+                background: #16171E;
+                HorizontalLayout {
+                    padding-left: 2px * scale;
+                    padding-right: 10px * scale;
+                    spacing: 6px * scale;
+                    Avatar {
+                        y: 0px;
+                        size: 22px * scale;
+                        gap: #16171E;
+                        initial: p.initial;
+                        tint: p.color;
+                        pic: p.pic;
+                        speaking: p.speaking;
+                    }
+                    Text {
+                        text: p.name;
+                        color: p.silenced ? #8B8D98 : p.speaking ? white : #DADCE8;
+                        font-size: 12px * scale;
+                        font-weight: p.speaking ? 600 : 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        max-width: 150px * scale;
+                    }
+                    if p.silenced: Icon { y: (28px * scale - self.height) / 2; commands: Icons.speaker-off; tint: #8B8D98; width: 13px * scale; height: 13px * scale; }
+                    if p.muted && !p.deafened: Icon { y: (28px * scale - self.height) / 2; commands: Icons.mic-off; tint: Theme.error; width: 13px * scale; height: 13px * scale; }
+                    if p.deafened: Icon { y: (28px * scale - self.height) / 2; commands: Icons.head-off; tint: Theme.error; width: 13px * scale; height: 13px * scale; }
                 }
             }
         }

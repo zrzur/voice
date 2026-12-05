@@ -14,6 +14,7 @@ mod memory;
 mod perms;
 mod reopen;
 mod model;
+mod overlay;
 mod pictures;
 mod session;
 mod settings;
@@ -74,6 +75,9 @@ enum Cmd {
     PickInput(usize),
     PickOutput(usize),
     Option(String, bool),
+    /// The overlay's corner or size
+    OverlayPick(String, i32),
+    OverlayOpacity(f32),
     /// Noise isolation 0 off, 1 standard, 2 strong, 3 AI
     Isolation(i32),
     /// Open a page of the Zrzur website in the browser
@@ -1170,6 +1174,9 @@ impl Controller {
                             self.show_error("Could not change opening with the computer.");
                         }
                     },
+                    "overlay" => self.settings.overlay = on,
+                    "overlay-always" => self.settings.overlay_always = on,
+                    "overlay-speaking-only" => self.settings.overlay_speaking_only = on,
                     "ptt" => {
                         self.settings.push_to_talk = on;
                         self.ptt_held = false;
@@ -1212,6 +1219,19 @@ impl Controller {
                     *self.ptt_key.lock() = Some(input);
                     self.settings.save();
                 }
+            }
+            Cmd::OverlayPick(what, i) => {
+                let i = i.clamp(0, 3) as u8;
+                match what.as_str() {
+                    "corner" => self.settings.overlay_corner = i,
+                    "size" => self.settings.overlay_size = i.min(2),
+                    _ => {}
+                }
+                self.settings.save();
+            }
+            Cmd::OverlayOpacity(v) => {
+                self.settings.overlay_opacity = v.clamp(0.3, 1.0);
+                self.settings.save();
             }
             Cmd::PttHeld(down) => {
                 self.ptt_held = down;
@@ -1293,6 +1313,11 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_call_name(v.call_name.into());
     ui.set_call_place(v.call_place.into());
     ui.set_call_state(v.call_state.into());
+    overlay::OVERLAY.with(|o| {
+        if let Some(o) = o.borrow_mut().as_mut() {
+            o.update(&v.people, &v.settings, v.in_call);
+        }
+    });
     sync_model(&ui.get_people(), v.people);
     sync_model(&ui.get_rows(), v.rows);
     ui.set_muted(v.muted);
@@ -1319,6 +1344,12 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_high_quality(v.settings.high_quality);
     ui.set_ptt_mode(v.settings.push_to_talk);
     ui.set_start_minimised(v.settings.start_minimised);
+    ui.set_overlay_on(v.settings.overlay);
+    ui.set_overlay_always(v.settings.overlay_always);
+    ui.set_overlay_speaking_only(v.settings.overlay_speaking_only);
+    ui.set_overlay_corner(v.settings.overlay_corner as i32);
+    ui.set_overlay_size(v.settings.overlay_size as i32);
+    ui.set_overlay_opacity(v.settings.overlay_opacity);
     ui.set_open_at_login(v.settings.open_at_login);
     ui.set_mic_volume(v.settings.mic_volume);
     ui.set_speaker_volume(v.settings.speaker_volume);
@@ -1349,7 +1380,7 @@ fn main() -> anyhow::Result<()> {
         .with_winit_window_attributes_hook(|attrs| {
             use slint::winit_030::winit::window::Theme;
             // dark window frame everywhere, like the rest of the app
-            let attrs = attrs.with_theme(Some(Theme::Dark));
+            let attrs = overlay::attributes(attrs.with_theme(Some(Theme::Dark)));
             // macOS: no light title bar; the window's buttons sit on our own
             // dark top strip, next to the logo
             #[cfg(target_os = "macos")]
@@ -1400,6 +1431,9 @@ fn main() -> anyhow::Result<()> {
     ui.set_inputs(ModelRc::new(VecModel::<SharedString>::default()));
     ui.set_outputs(ModelRc::new(VecModel::<SharedString>::default()));
     PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
+    // the overlay over games (hidden until a call and a full-screen game)
+    let over = PICTURES.with(|list| overlay::Overlay::new(ModelRc::from(list.clone())));
+    overlay::OVERLAY.with(|o| *o.borrow_mut() = over);
     ui.set_mac(cfg!(target_os = "macos") && !windows_look());
     ui.set_frameless(cfg!(target_os = "windows"));
     {
@@ -1479,6 +1513,10 @@ fn main() -> anyhow::Result<()> {
         ui.on_pick_output(move |i| drop(t.send(Cmd::PickOutput(i.max(0) as usize))));
         let t = tx.clone();
         ui.on_option(move |n, v| drop(t.send(Cmd::Option(n.into(), v))));
+        let t = tx.clone();
+        ui.on_overlay_pick(move |n, i| drop(t.send(Cmd::OverlayPick(n.into(), i))));
+        let t = tx.clone();
+        ui.on_overlay_opacity_changed(move |v| drop(t.send(Cmd::OverlayOpacity(v))));
     }
     {
         let t = tx.clone();
@@ -1614,7 +1652,12 @@ fn main() -> anyhow::Result<()> {
                 controller.inputs = audio::input_names();
                 controller.outputs = audio::output_names();
             }
-            if kind == "call" || kind == "ptt" {
+            if kind == "overlay" {
+                // the overlay over any window (not saved)
+                controller.settings.overlay = true;
+                controller.settings.overlay_always = true;
+            }
+            if kind == "call" || kind == "ptt" || kind == "overlay" {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
