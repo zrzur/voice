@@ -83,7 +83,26 @@ jobs:
         run: cargo install cargo-packager --locked
 
       - name: Package
+        if: runner.os != 'Linux'
         run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+
+      # cargo-packager leaves AppRun as 0744 and today's appimagetool refuses
+      # that (others could not run it): build the AppDir, open its permissions,
+      # then pack it again
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo packager --release --target ${{ matrix.target }} --formats deb
+          cargo packager --release --target ${{ matrix.target }} --formats appimage || true
+          dir=target/installers/.cargo-packager/appimage/zrzur-voice.AppDir
+          test -d "$dir"
+          chmod -R a+rX "$dir"
+          chmod a+rx "$dir/AppRun"
+          wget -qO appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool "$dir" "target/installers/zrzur-voice_${version}_x86_64.AppImage"
+          ls -l target/installers
 
       - name: Name the installers
         shell: bash
