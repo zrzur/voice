@@ -15,6 +15,7 @@ pub struct Settings {
     /// Noise isolation: 0 off, 1 standard (WebRTC noise suppression),
     /// 2 strong (that, plus the RNNoise network and a voice gate that keeps
     /// the microphone silent between words: keys, mouse, fans, the game)
+    /// 3 AI: DeepFilterNet 3 instead of both, with the same voice gate
     pub isolation: u8,
     pub auto_gain: bool,
     /// Music mode: 128 kbps, no voice processing, no DTX

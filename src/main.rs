@@ -75,10 +75,7 @@ enum Cmd {
     PickInput(usize),
     PickOutput(usize),
     Option(String, bool),
-    /// The overlay's corner or size
-    OverlayPick(String, i32),
-    OverlayOpacity(f32),
-    /// Noise isolation 0 off, 1 standard, 2 strong
+    /// Noise isolation 0 off, 1 standard, 2 strong, 3 AI
     Isolation(i32),
     /// Open a page of the Zrzur website in the browser
     OpenLink(String),
@@ -522,6 +519,11 @@ impl Controller {
         let strong = self.settings.isolation >= 2 && !self.settings.high_quality;
         self.shared.rnnoise.store(strong, Ordering::Relaxed);
         self.shared.gate.store(strong, Ordering::Relaxed);
+        let ai = self.settings.isolation >= 3 && !self.settings.high_quality;
+        self.shared.deep.store(ai, Ordering::Relaxed);
+        if ai && (self.call.is_some() || self.mic_test.is_some()) {
+            self.shared.load_deep();
+        }
     }
 
     fn start_session(&mut self, session: Session) {
@@ -719,7 +721,9 @@ impl Controller {
     fn apply_processing(&self) {
         let s = &self.settings;
         let hq = s.high_quality;
-        self.shared.set_processing(s.echo_cancellation && !hq, s.isolation >= 1 && !hq, s.auto_gain && !hq);
+        // the AI level cleans the noise itself: WebRTC's only at 1 and 2
+        let webrtc_noise = (1..=2).contains(&s.isolation) && !hq;
+        self.shared.set_processing(s.echo_cancellation && !hq, webrtc_noise, s.auto_gain && !hq);
         self.sync_audio_flags();
     }
 
@@ -1188,7 +1192,7 @@ impl Controller {
                 }
             }
             Cmd::Isolation(level) => {
-                self.settings.isolation = level.clamp(0, 2) as u8;
+                self.settings.isolation = level.clamp(0, 3) as u8;
                 self.settings.save();
                 self.apply_processing();
             }
