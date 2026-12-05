@@ -55,6 +55,10 @@ pub fn open(url: &str) {
     if !(url.starts_with("zrzur://") || url.starts_with("https://app.zrzur.com/")) {
         return;
     }
+    // a request without its code (the sample screen) leads nowhere
+    if url.ends_with("code=") {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
