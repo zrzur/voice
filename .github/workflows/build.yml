@@ -82,9 +82,25 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
 
-      - name: Package
-        if: runner.os != 'Linux'
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
         run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+
+      # The linker's signature covers only the program, not Info.plist or the
+      # resources, and a downloaded copy would then be "damaged". Sign the
+      # whole bundle (ad hoc: there is no Developer ID yet), then put it in
+      # the disk image with a link to Applications.
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo packager --release --target ${{ matrix.target }} --formats app
+          app=$(ls -d target/installers/*.app)
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          stage=$(mktemp -d)
+          cp -R "$app" "$stage/"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "Zrzur Voice" -srcfolder "$stage" -fs HFS+ -format UDZO -ov target/installers/zrzur-voice.dmg
 
       # cargo-packager leaves AppRun as 0744 and today's appimagetool refuses
       # that (others could not run it): build the AppDir, open its permissions,

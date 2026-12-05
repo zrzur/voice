@@ -48,6 +48,7 @@ members = [".", "crates/hotkey"]
 product-name = "Zrzur Voice"
 identifier = "com.zrzur.voice"
 publisher = "Zrzur"
+authors = ["Zrzur contributors"]
 category = "SocialNetworking"
 copyright = "© 2026 Zrzur contributors. AGPL-3.0-only"
 description = "Voice rooms only, light enough to run while you play."
@@ -60,7 +61,7 @@ minimum-system-version = "11.0"
 info-plist-path = "assets/Info.plist"
 
 [package.metadata.packager.deb]
-depends = ["libasound2", "libxkbcommon-x11-0", "libfontconfig1"]
+depends = ["libasound2", "libgtk-3-0", "libxkbcommon-x11-0", "libfontconfig1"]
 
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"
