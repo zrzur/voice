@@ -1360,10 +1360,21 @@ fn main() -> anyhow::Result<()> {
             #[cfg(target_os = "windows")]
             let attrs = {
                 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
-                attrs
+                use slint::winit_030::winit::platform::windows::IconExtWindows;
+                use slint::winit_030::winit::window::Icon;
+                let attrs = attrs
                     .with_decorations(false)
                     .with_undecorated_shadow(true)
-                    .with_corner_preference(CornerPreference::Round)
+                    .with_corner_preference(CornerPreference::Round);
+                // the taskbar shows the big icon, which Slint does not set:
+                // the one build.rs puts in the program (resource 1)
+                match Icon::from_resource(1, None) {
+                    Ok(icon) => attrs.with_taskbar_icon(Some(icon)),
+                    Err(e) => {
+                        log::warn!("taskbar icon: {e}");
+                        attrs
+                    }
+                }
             };
             attrs
         })
@@ -1383,6 +1394,7 @@ fn main() -> anyhow::Result<()> {
     ui.set_outputs(ModelRc::new(VecModel::<SharedString>::default()));
     PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
     ui.set_mac(cfg!(target_os = "macos") && !windows_look());
+    ui.set_frameless(cfg!(target_os = "windows"));
     {
         let weak = ui.as_weak();
         let w = weak.clone();

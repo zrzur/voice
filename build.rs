@@ -7,4 +7,16 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-ObjC");
     }
+    // Windows: the icon and name inside the program, for the taskbar,
+    // Explorer, the Start menu and the installer's shortcuts
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon_with_id("assets/icon.ico", "1")
+            .set("ProductName", "Zrzur Voice")
+            .set("FileDescription", "Zrzur Voice")
+            .set("CompanyName", "Zrzur")
+            .set("LegalCopyright", "© 2026 Zrzur contributors. AGPL-3.0-only");
+        res.compile().expect("Windows resources");
+    }
 }

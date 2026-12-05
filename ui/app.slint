@@ -973,6 +973,11 @@ component TitleStrip inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
+    // Windows: no system frame; our dark top strip carries minimize and
+    // close. Slint sets the frame from this on every update, so the window
+    // hook alone is not enough.
+    in property <bool> frameless;
+    no-frame: frameless;
     title: "Zrzur Voice";
     icon: @image-url("../assets/icon.png");
     preferred-width: 340px;
