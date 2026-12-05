@@ -1,0 +1,387 @@
+//! The overlay: who is in the call, small, in a corner over a full-screen
+//! game. It must never get in the game's way:
+//!
+//! - clicks go through it to the game, and it never takes the keyboard;
+//! - it is not in the taskbar or Alt-Tab, and stays above the game;
+//! - it is drawn only when something changes (who talks, who joins).
+//!
+//! It is its own window, not drawn inside the game: nothing is injected, so
+//! anti-cheat has nothing to object to. Games in "borderless" or "windowed
+//! full screen" show it; "exclusive full screen" covers it.
+//!
+//! See-through: the software renderer has no transparency, so Windows makes
+//! one colour (the window's background) invisible and fades the rest; macOS
+//! shows one small panel and fades it as a whole.
+
+use crate::settings::Settings;
+use crate::{OverlayWindow, Person};
+use slint::winit_030::{winit, WinitWindowAccessor};
+use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
+use std::time::Duration;
+
+/// The window title the window hook recognises the overlay by
+pub const TITLE: &str = "Zrzur Voice overlay";
+
+/// A screen area in physical pixels
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What is in front right now
+#[derive(Default)]
+struct Front {
+    /// A window of another app covers its whole screen (a game)
+    full_screen: bool,
+    /// Zrzur Voice itself is in front: its own window shows the call
+    ours: bool,
+    /// The screen of the window in front, when known
+    area: Option<Area>,
+}
+
+pub struct Overlay {
+    ui: OverlayWindow,
+    people: std::rc::Rc<VecModel<Person>>,
+    /// Shown once through Slint, so the native window exists
+    created: bool,
+    shown: bool,
+    want: bool,
+    always: bool,
+    corner: u8,
+    opacity: f32,
+    timer: slint::Timer,
+}
+
+impl Overlay {
+    pub fn new(pictures: ModelRc<slint::Image>) -> Option<Self> {
+        let ui = OverlayWindow::new().map_err(|e| log::warn!("overlay: {e}")).ok()?;
+        ui.global::<crate::Pictures>().set_list(pictures);
+        ui.set_keyed(cfg!(windows));
+        let people = std::rc::Rc::new(VecModel::<Person>::default());
+        ui.set_people(ModelRc::from(people.clone()));
+        Some(Self {
+            ui,
+            people,
+            created: false,
+            shown: false,
+            want: false,
+            always: false,
+            corner: 0,
+            opacity: 0.85,
+            timer: slint::Timer::default(),
+        })
+    }
+
+    /// The call's people and the settings, after each change
+    pub fn update(&mut self, people: &[Person], settings: &Settings, in_call: bool) {
+        let list: Vec<Person> = people
+            .iter()
+            .filter(|p| !settings.overlay_speaking_only || p.speaking)
+            .cloned()
+            .collect();
+        let want = settings.overlay && in_call && !list.is_empty();
+        // only touch the model when something changed: no redraw otherwise
+        let same = self.people.row_count() == list.len()
+            && list.iter().enumerate().all(|(i, p)| self.people.row_data(i).as_ref() == Some(p));
+        if !same {
+            self.people.set_vec(list);
+        }
+        let scale = match settings.overlay_size {
+            0 => 0.85,
+            2 => 1.25,
+            _ => 1.0,
+        };
+        if self.ui.get_scale() != scale {
+            self.ui.set_scale(scale);
+        }
+        if self.ui.get_corner() != settings.overlay_corner as i32 {
+            self.ui.set_corner(settings.overlay_corner as i32);
+        }
+        let opacity = settings.overlay_opacity.clamp(0.3, 1.0);
+        let changed = self.always != settings.overlay_always
+            || self.corner != settings.overlay_corner
+            || (self.opacity - opacity).abs() > 0.005;
+        self.always = settings.overlay_always;
+        self.corner = settings.overlay_corner;
+        self.opacity = opacity;
+
+        if want != self.want || changed {
+            self.want = want;
+            if want {
+                // look again each second: games come and go
+                self.timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), || {
+                    OVERLAY.with(|o| {
+                        if let Some(o) = o.borrow_mut().as_mut() {
+                            o.refresh();
+                        }
+                    })
+                });
+            } else {
+                self.timer.stop();
+            }
+            if changed && self.created {
+                self.setup();
+            }
+            self.refresh();
+        } else if want && !same {
+            // a bottom corner keeps its place as the list grows
+            self.place(None);
+        }
+    }
+
+    /// Show or hide for what is in front now, in the right place
+    fn refresh(&mut self) {
+        let front = native::front();
+        let show = self.want && !front.ours && (front.full_screen || self.always);
+        if !show {
+            self.set_shown(false);
+            return;
+        }
+        if !self.created {
+            // the first show makes the native window (not focused, not in
+            // the taskbar: see the window hook in main.rs)
+            if let Err(e) = self.ui.show() {
+                log::warn!("overlay: {e}");
+                return;
+            }
+            self.created = true;
+            self.shown = true;
+            self.setup();
+        }
+        self.place(front.area);
+        self.set_shown(true);
+    }
+
+    /// Clicks through, never focused, on top, see-through
+    fn setup(&self) {
+        let opacity = self.opacity;
+        self.ui.window().with_winit_window(|w| native::setup(w, opacity));
+    }
+
+    fn set_shown(&mut self, on: bool) {
+        if !self.created || self.shown == on {
+            return;
+        }
+        self.shown = on;
+        self.ui.window().with_winit_window(|w| native::show(w, on));
+    }
+
+    /// Into the chosen corner of the screen the game is on
+    fn place(&self, area: Option<Area>) {
+        if !self.created {
+            return;
+        }
+        let window = self.ui.window();
+        let Some(area) = area.or_else(|| {
+            window
+                .with_winit_window(|w| w.current_monitor().or_else(|| w.primary_monitor()))
+                .flatten()
+                .map(|m| Area { x: m.position().x, y: m.position().y, w: m.size().width, h: m.size().height })
+        }) else {
+            return;
+        };
+        let size = window.size();
+        let margin = (16.0 * window.scale_factor()) as i32;
+        let right = self.corner == 1 || self.corner == 3;
+        let bottom = self.corner >= 2;
+        let x = if right { area.x + area.w as i32 - size.width as i32 - margin } else { area.x + margin };
+        // below the top edge, where games put little; above the taskbar
+        let y = if bottom { area.y + area.h as i32 - size.height as i32 - margin * 4 } else { area.y + margin * 2 };
+        let pos = slint::PhysicalPosition::new(x, y);
+        if window.position() != pos {
+            window.set_position(pos);
+        }
+    }
+}
+
+thread_local! {
+    pub static OVERLAY: std::cell::RefCell<Option<Overlay>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only for the overlay window: made without focus and kept out of the
+/// taskbar from the start (the window hook in main.rs)
+pub fn attributes(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    if attrs.title != TITLE {
+        return attrs;
+    }
+    let attrs = attrs.with_active(false).with_resizable(false);
+    #[cfg(windows)]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attrs.with_skip_taskbar(true)
+    };
+    attrs
+}
+
+#[cfg(windows)]
+mod native {
+    use super::{winit, Area, Front};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+
+    /// The overlay's background, #010001, which Windows leaves out (0x00BBGGRR)
+    const KEY: u32 = 0x0001_0001;
+
+    fn hwnd(w: &winit::window::Window) -> Option<HWND> {
+        match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    pub fn setup(w: &winit::window::Window, opacity: f32) {
+        let _ = w.set_cursor_hittest(false);
+        let Some(hwnd) = hwnd(w) else { return };
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let want = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | want);
+            SetLayeredWindowAttributes(hwnd, KEY, (opacity * 255.0).round() as u8, LWA_COLORKEY | LWA_ALPHA);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    pub fn show(w: &winit::window::Window, on: bool) {
+        let Some(hwnd) = hwnd(w) else { return };
+        unsafe {
+            if on {
+                // winit's own show would take the focus from the game
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub(super) fn front() -> Front {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() || fg == GetShellWindow() || fg == GetDesktopWindow() {
+                return Front::default();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == GetCurrentProcessId() {
+                return Front { ours: true, ..Default::default() };
+            }
+            // the desktop behind the icons
+            let mut class = [0u16; 32];
+            let n = GetClassNameW(fg, class.as_mut_ptr(), class.len() as i32);
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            if class == "WorkerW" || class == "Progman" || class == "Shell_TrayWnd" {
+                return Front::default();
+            }
+            let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return Front::default();
+            }
+            let m = info.rcMonitor;
+            let area = Area { x: m.left, y: m.top, w: (m.right - m.left) as u32, h: (m.bottom - m.top) as u32 };
+            let mut r: RECT = std::mem::zeroed();
+            let full_screen = GetWindowRect(fg, &mut r) != 0
+                && r.left <= m.left
+                && r.top <= m.top
+                && r.right >= m.right
+                && r.bottom >= m.bottom;
+            Front { full_screen, ours: false, area: Some(area) }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::{winit, Front};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    fn ns_window(w: &winit::window::Window) -> Option<*mut AnyObject> {
+        match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::AppKit(h) => {
+                let view = h.ns_view.as_ptr() as *mut AnyObject;
+                let window: *mut AnyObject = unsafe { msg_send![view, window] };
+                (!window.is_null()).then_some(window)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn setup(w: &winit::window::Window, opacity: f32) {
+        let _ = w.set_cursor_hittest(false);
+        let Some(win) = ns_window(w) else { return };
+        unsafe {
+            // NSStatusWindowLevel: above full-screen apps' windows
+            let _: () = msg_send![win, setLevel: 25isize];
+            // every desktop, beside full-screen apps, not in Cmd-` cycling
+            let behaviour: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+            let _: () = msg_send![win, setCollectionBehavior: behaviour];
+            let _: () = msg_send![win, setAlphaValue: opacity as f64];
+            let _: () = msg_send![win, setHasShadow: false];
+            let _: () = msg_send![win, setHidesOnDeactivate: false];
+        }
+    }
+
+    pub fn show(w: &winit::window::Window, on: bool) {
+        let Some(win) = ns_window(w) else { return };
+        unsafe {
+            if on {
+                // in front without taking the keyboard or activating the app
+                let _: () = msg_send![win, orderFrontRegardless];
+            } else {
+                let _: () = msg_send![win, orderOut: std::ptr::null::<AnyObject>()];
+            }
+        }
+    }
+
+    pub(super) fn front() -> Front {
+        unsafe {
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let app: *mut AnyObject = msg_send![workspace, frontmostApplication];
+            if app.is_null() {
+                return Front::default();
+            }
+            let pid: i32 = msg_send![app, processIdentifier];
+            if pid as u32 == std::process::id() {
+                return Front { ours: true, ..Default::default() };
+            }
+            // the app in front hides the menu bar: a full-screen game or a
+            // full-screen window (FullScreen, HideMenuBar, AutoHideMenuBar)
+            let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let options: usize = msg_send![nsapp, currentSystemPresentationOptions];
+            let full_screen = options & ((1 << 10) | (1 << 3) | (1 << 2)) != 0;
+            Front { full_screen, ours: false, area: None }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod native {
+    use super::{winit, Front};
+
+    pub fn setup(w: &winit::window::Window, _opacity: f32) {
+        let _ = w.set_cursor_hittest(false);
+    }
+
+    pub fn show(w: &winit::window::Window, on: bool) {
+        w.set_visible(on);
+    }
+
+    /// Not known here: only "outside games too" shows it on Linux
+    pub(super) fn front() -> Front {
+        Front::default()
+    }
+}
