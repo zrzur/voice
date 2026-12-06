@@ -74,6 +74,34 @@ pub fn listen(handler: impl Fn(Input, bool) + Send + Sync + 'static) -> Result<(
     result
 }
 
+/// A key or button the app's own window received. Windows does not run a
+/// process's low-level hooks while that process's window is in front, so
+/// without this, choosing a key in the settings (or a shortcut while the
+/// window is open) did nothing. Shares the hook's record of what is held:
+/// a press reaching both ways counts once. Elsewhere the listener already
+/// sees everything, and this does nothing.
+pub fn feed(input: Input, down: bool) {
+    platform::feed(input, down)
+}
+
+/// The key for a keyboard scancode as the window reports it (extended keys
+/// with 0xE0 in the high byte), in the same codes the listener uses.
+/// Windows only; elsewhere `None`.
+pub fn key_from_scancode(scancode: u32) -> Option<Input> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX};
+        // left and right Shift, Ctrl, Alt stay apart, as the hook reports them
+        let vk = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) };
+        (vk != 0).then_some(Input::Key(vk))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scancode;
+        None
+    }
+}
+
 /// Stop reporting (the listener thread stays, idle).
 pub fn stop() {
     if let Ok(mut h) = HANDLER.lock() {
@@ -240,6 +268,9 @@ mod platform {
         }
     }
 
+    /// The event tap sees the app's own window too: nothing to add
+    pub fn feed(_input: super::Input, _down: bool) {}
+
     pub fn start() -> Result<(), String> {
         if !allowed() {
             request();
@@ -338,16 +369,37 @@ mod platform {
         }
     }
 
-    fn mouse_state(button: u32, down: bool) {
-        if let Ok(mut set) = MOUSE_DOWN.lock() {
-            let set = set.get_or_insert_with(Default::default);
-            if down {
-                set.insert(button);
-            } else {
-                set.remove(&button);
+    /// Records a press or release; true when it changes what is held
+    /// (a repeat, or the same press seen by the hook and by the window, is
+    /// not news)
+    fn record(set: &std::sync::Mutex<Option<std::collections::HashSet<u32>>>, code: u32, down: bool) -> bool {
+        match set.lock() {
+            Ok(mut set) => {
+                let set = set.get_or_insert_with(Default::default);
+                if down {
+                    set.insert(code)
+                } else {
+                    set.remove(&code)
+                }
             }
+            Err(_) => false,
         }
-        emit(Input::Mouse(button), down);
+    }
+
+    fn mouse_state(button: u32, down: bool) {
+        if record(&MOUSE_DOWN, button, down) {
+            emit(Input::Mouse(button), down);
+        }
+    }
+
+    pub fn feed(input: Input, down: bool) {
+        let news = match input {
+            Input::Key(vk) => record(&DOWN, vk, down),
+            Input::Mouse(b) => record(&MOUSE_DOWN, b, down),
+        };
+        if news {
+            emit(input, down);
+        }
     }
 
     unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -357,14 +409,9 @@ mod platform {
             let down = matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN);
             let up = matches!(wparam, WM_KEYUP | WM_SYSKEYUP);
             // Windows repeats key-down while held: report the first only
-            if let Ok(mut set) = DOWN.lock() {
-                let set = set.get_or_insert_with(Default::default);
-                if down && set.insert(vk) {
-                    emit(Input::Key(vk), true);
-                } else if up {
-                    set.remove(&vk);
-                    emit(Input::Key(vk), false);
-                }
+            // (and a press the window already fed in, once)
+            if (down || up) && record(&DOWN, vk, down) {
+                emit(Input::Key(vk), down);
             }
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -429,6 +476,7 @@ mod platform {
     pub fn start() -> Result<(), String> {
         Err("push to talk is not supported here yet".into())
     }
+    pub fn feed(_input: super::Input, _down: bool) {}
 }
 
 #[cfg(test)]
@@ -442,5 +490,31 @@ mod tests {
         }
         assert_eq!(Input::from_code("nope"), None);
         assert_eq!(Input::Mouse(3).label(), "Mouse 4");
+    }
+
+    /// The window and the hook can both see one press: it counts once, and
+    /// key repeats do not count at all.
+    #[cfg(windows)]
+    #[test]
+    fn a_press_seen_twice_counts_once() {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        *HANDLER.lock().unwrap() = Some(Box::new(move |i, d| log.lock().unwrap().push((i, d))));
+        // F13 and the second side button: nothing a test machine holds
+        let (key, side) = (Input::Key(0x7C), Input::Mouse(4));
+        for (input, down) in [(key, true), (key, true), (side, true), (key, false), (key, false), (side, false), (side, false)] {
+            feed(input, down);
+        }
+        *HANDLER.lock().unwrap() = None;
+        assert_eq!(*seen.lock().unwrap(), [(key, true), (side, true), (key, false), (side, false)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scancodes_give_the_hooks_key_codes() {
+        // 0x43 F9, 0x1D left Ctrl, 0xE01D right Ctrl (extended)
+        assert_eq!(key_from_scancode(0x43), Some(Input::Key(0x78)));
+        assert_eq!(key_from_scancode(0x1D), Some(Input::Key(0xA2)));
+        assert_eq!(key_from_scancode(0xE01D), Some(Input::Key(0xA3)));
     }
 }
