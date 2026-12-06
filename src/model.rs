@@ -186,6 +186,7 @@ fn parse_categories(v: &Value) -> Vec<Category> {
         .into_iter()
         .flatten()
         .map(|c| Category {
+            title: c["title"].as_str().unwrap_or_default().to_string(),
             channels: string_list(&c["channels"]),
             default: Override::parse(&c["default_permissions"]),
             roles: Override::parse_map(&c["role_permissions"]),
@@ -807,16 +808,20 @@ pub fn demo() -> Model {
                 {"_id": "u3", "username": "layla", "display_name": "ليلى"},
                 {"_id": "u4", "username": "karim", "display_name": "Karim"},
                 {"_id": "u5", "username": "nour", "display_name": "نور"},
-                {"_id": "u6", "username": "alex", "display_name": "Alex"}
+                {"_id": "u6", "username": "alex", "display_name": "Alex"},
+                {"_id": "b1", "username": "haris", "display_name": "Haris", "bot": {"owner": "u1"}}
             ],
             "servers": [
-                {"_id": "s1", "name": "سيرفر زرزور الرسمي", "owner": "u9", "default_permissions": 76477890560u64, "channels": ["t1", "v1", "v2", "v3", "v6"],
+                {"_id": "s1", "name": "سيرفر زرزور الرسمي", "owner": "u9", "default_permissions": 76477890560u64, "channels": ["t1", "t2", "t3", "v1", "v2", "v3", "v6"],
+                    "categories": [{"id": "c1", "title": "Chat", "channels": ["t1", "t2", "t3"]}, {"id": "c2", "title": "Voice", "channels": ["v1", "v2", "v3", "v6"]}],
                     "roles": {"r1": {"name": "Mods", "colour": "#55DCC8", "rank": 0, "permissions": {"a": 0, "d": 0}},
                               "r2": {"name": "Streamers", "colour": "#F3B96B", "rank": 1, "permissions": {"a": 0, "d": 0}}}},
                 {"_id": "s2", "name": "Squad Night", "owner": "u9", "default_permissions": 76477890560u64, "channels": ["v4", "v5", "v7"]}
             ],
             "channels": [
                 {"_id": "t1", "channel_type": "TextChannel", "server": "s1", "name": "general"},
+                {"_id": "t2", "channel_type": "TextChannel", "server": "s1", "name": "clips"},
+                {"_id": "t3", "channel_type": "TextChannel", "server": "s1", "name": "looking-for-group"},
                 {"_id": "v1", "channel_type": "TextChannel", "server": "s1", "name": "ألعاب · غرفة 1", "voice": {"chat": "t1"}},
                 {"_id": "v2", "channel_type": "TextChannel", "server": "s1", "name": "سهرة", "voice": {"max_users": 2}},
                 {"_id": "v3", "channel_type": "TextChannel", "server": "s1", "name": "Create a room", "voice": {"maker": true}},

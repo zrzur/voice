@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const API_URL: &str = "https://api.zrzur.com";
+/// The largest picture read (avatars, icons, previews; 12 MB)
+const PICTURE_MAX: usize = 12 * 1024 * 1024;
 
 /// A signed-in session, as kept on this computer (see session.rs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,6 +88,31 @@ fn chat_error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
         Some("RateLimited") => anyhow!("Too many messages. Wait a moment."),
         _ => error_text(status, body),
     }
+}
+
+/// Why a bot command could not run, in the Zrzur app's words
+fn interaction_error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    match v["type"].as_str() {
+        Some("ApplicationOffline") => anyhow!("The bot is offline right now."),
+        Some("ApplicationNotInstalled") => anyhow!("This bot is not available in this channel."),
+        Some("UnknownCommand") => anyhow!("This command no longer exists."),
+        Some("MissingPermission") => anyhow!("You are not allowed to do this."),
+        Some("FailedValidation") => match v["error"].as_str() {
+            Some(why) if !why.is_empty() => anyhow!("{why}"),
+            _ => anyhow!("Some of the values are not valid."),
+        },
+        Some("InteractionExpired") => anyhow!("This has expired."),
+        Some("TooManyRequests") | Some("RateLimited") => anyhow!("Slow down a little and try again."),
+        Some("Blocked") => anyhow!("You stopped this bot."),
+        Some("UnknownChannel") | Some("InvalidOperation") => anyhow!("Commands can't be used in this chat."),
+        _ => chat_error_text(status, body),
+    }
+}
+
+/// The words of a command's error (already plain)
+pub fn interaction_error(e: &anyhow::Error) -> String {
+    format!("{e:#}")
 }
 
 fn error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
@@ -316,13 +343,27 @@ impl Api {
     /// address, never to the file server.
     pub async fn picture(&self, url: &str) -> Result<Vec<u8>> {
         let mut req = self.http.get(url);
-        if url.starts_with(API_URL) {
+        // the API itself, not a look-alike host (api.zrzur.com.example)
+        let own = url == API_URL || url.strip_prefix(API_URL).is_some_and(|rest| rest.starts_with('/'));
+        if own {
             if let Some(token) = &self.token {
                 req = req.header("X-Session-Token", token);
             }
         }
-        let res = req.send().await?.error_for_status()?;
-        Ok(res.bytes().await?.to_vec())
+        let mut res = req.send().await?.error_for_status()?;
+        // a picture is small: a huge file (a link preview of a video, a
+        // broken server) is not read into memory
+        if res.content_length().is_some_and(|n| n > PICTURE_MAX as u64) {
+            bail!("picture too large");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            if bytes.len() + chunk.len() > PICTURE_MAX {
+                bail!("picture too large");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     pub async fn user(&self, id: &str) -> Result<Value> {
@@ -369,6 +410,51 @@ impl Api {
         }
         self.request(reqwest::Method::POST, &format!("/channels/{channel}/messages"), Some(body), Some(nonce), chat_error_text)
             .await
+    }
+
+    /// Change the words of your own message
+    pub async fn edit_message(&self, channel: &str, id: &str, content: &str) -> Result<Value> {
+        let path = format!("/channels/{}/messages/{}", path_segment(channel), path_segment(id));
+        self.request(reqwest::Method::PATCH, &path, Some(json!({ "content": content })), None, chat_error_text).await
+    }
+
+    /// Delete a message (yours, or anyone's with Manage Messages)
+    pub async fn delete_message(&self, channel: &str, id: &str) -> Result<()> {
+        let path = format!("/channels/{}/messages/{}", path_segment(channel), path_segment(id));
+        self.request(reqwest::Method::DELETE, &path, None, None, chat_error_text).await?;
+        Ok(())
+    }
+
+    /// What your account (and the server's level) allows: screen share size
+    /// and frame rate among them
+    pub async fn entitlements(&self, server: Option<&str>) -> Result<Value> {
+        let path = match server {
+            Some(s) => format!("/billing/entitlements?server={}", path_segment(s)),
+            None => "/billing/entitlements".to_string(),
+        };
+        self.send(reqwest::Method::GET, &path, None).await
+    }
+
+    /// The bot commands you may use in a server's channel
+    pub async fn server_commands(&self, server: &str, channel: &str) -> Result<Value> {
+        let path = format!("/servers/{}/commands?channel={}", path_segment(server), path_segment(channel));
+        self.send(reqwest::Method::GET, &path, None).await
+    }
+
+    /// The commands of a bot (a direct message with it)
+    pub async fn bot_commands(&self, bot: &str) -> Result<Value> {
+        self.send(reqwest::Method::GET, &format!("/bots/{}/commands", path_segment(bot)), None).await
+    }
+
+    /// Run a bot command; the answer comes through the events socket
+    pub async fn interaction(&self, body: Value) -> Result<Value> {
+        self.request(reqwest::Method::POST, "/interactions", Some(body), None, interaction_error_text).await
+    }
+
+    /// Ask a bot for values of the option being written; they come as
+    /// `InteractionAutocompleteResult` (or in the answer)
+    pub async fn autocomplete(&self, body: Value) -> Result<Value> {
+        self.request(reqwest::Method::POST, "/interactions/autocomplete", Some(body), None, interaction_error_text).await
     }
 
     /// Add (`on`) or take back your reaction

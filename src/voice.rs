@@ -193,7 +193,7 @@ impl Call {
             let shared = shared.clone();
             let (room, mic) = (room.clone(), mic.clone());
             tokio::spawn(async move {
-                let mut readers: HashMap<String, JoinHandle<()>> = HashMap::new();
+                let mut readers = Readers::default();
                 let mut shared_screens = sharing(&room);
                 let _ = events.send(CallEvent::Sharing(shared_screens.clone()));
                 while let Some(event) = room_events.recv().await {
@@ -279,7 +279,7 @@ impl Call {
                         _ => {}
                     }
                 }
-                for (_, r) in readers {
+                for (_, r) in readers.drain() {
                     r.abort();
                 }
             })
@@ -321,9 +321,40 @@ impl Call {
         }
     }
 
+    /// The room (to share a screen in it)
+    pub fn room(&self) -> Arc<Room> {
+        self.room.clone()
+    }
+
     pub async fn leave(self) {
         let _ = self.room.close().await;
         // the rest happens in drop
+    }
+}
+
+/// Who is heard: one reading task per voice track. When the watcher is
+/// stopped (the call ends), its readers stop with it, never left running.
+#[derive(Default)]
+struct Readers(HashMap<String, JoinHandle<()>>);
+
+impl std::ops::Deref for Readers {
+    type Target = HashMap<String, JoinHandle<()>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Readers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        for (_, t) in self.0.drain() {
+            t.abort();
+        }
     }
 }
 

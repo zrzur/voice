@@ -103,6 +103,8 @@ pub struct Message {
     pub content: String,
     pub files: Vec<File>,
     pub embeds: Vec<Embed>,
+    /// A bot's buttons, menus and cards under it
+    pub components: Vec<crate::components::Block>,
     pub reactions: Vec<Reaction>,
     /// The messages this one answers
     pub replies: Vec<String>,
@@ -113,6 +115,8 @@ pub struct Message {
     pub system: Option<Value>,
     pub edited: bool,
     pub sending: Sending,
+    /// A bot's answer only you see (it lives here only, until you go)
+    pub ephemeral: bool,
 }
 
 /// What a server knows of a member: the name and picture they use there,
@@ -270,6 +274,7 @@ pub fn parse(v: &Value) -> Option<Message> {
         content: v["content"].as_str().unwrap_or_default().to_string(),
         files: parse_files(&v["attachments"]),
         embeds: parse_embeds(&v["embeds"]),
+        components: crate::components::parse(&v["components"]),
         reactions: parse_reactions(&v["reactions"]),
         replies: replies.collect(),
         mentions: list(&v["mentions"]),
@@ -277,6 +282,7 @@ pub fn parse(v: &Value) -> Option<Message> {
         system: v.get("system").filter(|s| s.is_object()).cloned(),
         edited: v["edited"].is_string(),
         sending: Sending::Sent,
+        ephemeral: v["ephemeral"].as_bool().unwrap_or(false),
     })
 }
 
@@ -324,7 +330,7 @@ impl Chat {
         }
     }
 
-    fn find(&mut self, id: &str) -> Option<&mut Message> {
+    pub fn find(&mut self, id: &str) -> Option<&mut Message> {
         self.messages.iter_mut().find(|m| m.id == id)
     }
 
@@ -374,9 +380,13 @@ impl Chat {
                 if data.get("reactions").is_some() {
                     m.reactions = parse_reactions(&data["reactions"]);
                 }
+                if data.get("components").is_some() {
+                    m.components = crate::components::parse(&data["components"]);
+                }
                 for field in v["clear"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
                     match field {
                         "Embeds" => m.embeds.clear(),
+                        "Components" => m.components.clear(),
                         "Content" => m.content.clear(),
                         _ => {}
                     }
@@ -465,6 +475,7 @@ impl Chat {
             content: content.to_string(),
             files: Vec::new(),
             embeds: Vec::new(),
+            components: Vec::new(),
             reactions: Vec::new(),
             replies: reply.map(|r| vec![r.to_string()]).unwrap_or_default(),
             mentions: Vec::new(),
@@ -472,6 +483,7 @@ impl Chat {
             system: None,
             edited: false,
             sending: Sending::Waiting,
+            ephemeral: false,
         });
     }
 

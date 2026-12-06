@@ -60,6 +60,8 @@ pub struct Overlay {
     /// What Windows shows now (drawn again only when it changes)
     #[cfg(windows)]
     painted: Vec<u8>,
+    /// Left out of screen captures as `privacy::HIDE` says (when last set)
+    private: Option<bool>,
 }
 
 /// The most people listed; the rest are "+N more"
@@ -90,6 +92,7 @@ impl Overlay {
             again: slint::Timer::default(),
             #[cfg(windows)]
             painted: Vec::new(),
+            private: None,
         })
     }
 
@@ -102,8 +105,12 @@ impl Overlay {
             .collect();
         let more = list.len().saturating_sub(MAX_SHOWN) as i32;
         list.truncate(MAX_SHOWN);
+        // anything that changes what is drawn (only then is it painted:
+        // a call sends updates many times a second)
+        let mut touched = false;
         if self.ui.get_more() != more {
             self.ui.set_more(more);
+            touched = true;
         }
         // only while someone else is in the call with you (alone, there is
         // nobody to show), and only when there is someone to list
@@ -114,6 +121,7 @@ impl Overlay {
             && list.iter().enumerate().all(|(i, p)| self.people.row_data(i).as_ref() == Some(p));
         if !same {
             self.people.set_vec(list);
+            touched = true;
         }
         let scale = match settings.overlay_size {
             0 => 0.85,
@@ -122,9 +130,11 @@ impl Overlay {
         };
         if self.ui.get_scale() != scale {
             self.ui.set_scale(scale);
+            touched = true;
         }
         if self.ui.get_corner() != settings.overlay_corner as i32 {
             self.ui.set_corner(settings.overlay_corner as i32);
+            touched = true;
         }
         let opacity = settings.overlay_opacity.clamp(0.3, 1.0);
         let changed = self.always != settings.overlay_always
@@ -135,6 +145,7 @@ impl Overlay {
         self.opacity = opacity;
 
         if want != self.want || changed {
+            touched = true;
             self.want = want;
             if want {
                 // look again each second: games come and go
@@ -156,7 +167,9 @@ impl Overlay {
             // a bottom corner keeps its place as the list grows
             self.place(None);
         }
-        self.paint_soon();
+        if touched {
+            self.paint_soon();
+        }
     }
 
     /// Draw now, and once more a moment later (a size change reaches the
@@ -245,6 +258,12 @@ impl Overlay {
         self.shown = on;
         self.ui.window().with_winit_window(|w| native::show(w, on));
         if on {
+            // out of streams and recordings (or back in), as Settings says
+            let hide = crate::privacy::HIDE.load(std::sync::atomic::Ordering::Relaxed);
+            if self.private != Some(hide) {
+                self.ui.window().with_winit_window(crate::privacy::apply);
+                self.private = Some(hide);
+            }
             self.paint();
         }
     }

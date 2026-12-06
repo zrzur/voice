@@ -69,6 +69,16 @@ pub struct Settings {
     pub chat_key: String,
     /// Show only this server in the list (empty: all of them)
     pub only_server: String,
+    /// Out from the side button, the window slides away by itself once you
+    /// click back into the game (off: it stays until you close it)
+    pub dock_autotuck: bool,
+    /// Screen share: 0 the best your account allows, 1 smooth (720p), 2 light (720p30)
+    pub share_quality: u8,
+    /// The key that starts and stops sharing your screen
+    pub share_key: String,
+    /// Zrzur Voice's windows are left out of screen captures: a stream or
+    /// a recording (OBS, Discord, the Game Bar) never shows your chats
+    pub hide_from_capture: bool,
 }
 
 /// What the window may be: the same limits as app.slint's AppWindow
@@ -116,6 +126,10 @@ impl Default for Settings {
             dock_place: 0.35,
             chat_key: String::new(),
             only_server: String::new(),
+            dock_autotuck: true,
+            share_quality: 0,
+            share_key: String::new(),
+            hide_from_capture: true,
         }
     }
 }
@@ -143,6 +157,7 @@ impl Settings {
         self.overlay_corner = self.overlay_corner.min(3);
         self.overlay_size = self.overlay_size.min(2);
         self.dock_side = self.dock_side.min(2);
+        self.share_quality = self.share_quality.min(2);
         self.dock_place = if self.dock_place.is_finite() { self.dock_place.clamp(0.0, 1.0) } else { 0.35 };
         self.overlay_opacity = if self.overlay_opacity.is_finite() { self.overlay_opacity.clamp(0.3, 1.0) } else { 0.85 };
         self.mic_volume = level(self.mic_volume);
@@ -187,6 +202,7 @@ impl Settings {
             "deafen" => &mut self.deafen_key,
             "overlay" => &mut self.overlay_key,
             "chat" => &mut self.chat_key,
+            "share" => &mut self.share_key,
             _ => return None,
         })
     }

@@ -75,6 +75,8 @@ pub struct Role {
 /// A category's overrides, used by the channels that follow it.
 #[derive(Clone, Debug, Default)]
 pub struct Category {
+    /// Its name, as a heading in the server's channel list
+    pub title: String,
     pub channels: Vec<String>,
     pub default: Option<Override>,
     pub roles: HashMap<String, Override>,
@@ -400,6 +402,7 @@ mod tests {
             channels: vec!["v1".into()],
             default: Some(Override { allow: 0, deny: CONNECT }),
             roles: HashMap::new(),
+            ..Default::default()
         }];
         let own = RoomRules { synced: true, ..Default::default() };
         assert_eq!(calc(Some(&member(&[])), &own, &cats) & CONNECT, 0);

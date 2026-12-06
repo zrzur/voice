@@ -89,17 +89,15 @@ const MAX_DECODE_BYTES: u64 = 128 << 20;
 /// Decode any picture the file server sends, crop the middle square,
 /// scale it down and cut its shape.
 pub fn prepare(bytes: &[u8], shape: Shape) -> anyhow::Result<SharedPixelBuffer<Rgba8Pixel>> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let img = reader.decode()?;
-    let (w, h) = (img.width(), img.height());
-    let side = w.min(h);
-    let square = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let small = square.resize_exact(SIDE, SIDE, FilterType::CatmullRom).to_rgba8();
+    use image::GenericImageView;
+    let small = one_of_few(|| -> anyhow::Result<image::RgbaImage> {
+        let img = decode(bytes)?;
+        let (w, h) = (img.width(), img.height());
+        let side = w.min(h);
+        // the middle square, read in place (no copy of the whole picture)
+        let square = img.view((w - side) / 2, (h - side) / 2, side, side);
+        Ok(image::imageops::resize(&*square, SIDE, SIDE, FilterType::CatmullRom))
+    })?;
 
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIDE, SIDE);
     for (out, (x, y, px)) in buf.make_mut_slice().iter_mut().zip(small.enumerate_pixels()) {
@@ -122,6 +120,27 @@ pub fn fit_media(width: u32, height: u32, max: f32) -> (f32, f32) {
     ((w * scale).round(), (h * scale).round())
 }
 
+/// At most two pictures are decoded at once: a chat full of photos would
+/// otherwise hold every one at full size together (memory the system then
+/// keeps from the game)
+static DECODING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static DECODED: std::sync::Condvar = std::sync::Condvar::new();
+const AT_ONCE: usize = 2;
+
+fn one_of_few<T>(f: impl FnOnce() -> T) -> T {
+    {
+        let mut n = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= AT_ONCE {
+            n = DECODED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+    }
+    let out = f();
+    *DECODING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    DECODED.notify_one();
+    out
+}
+
 fn decode(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
@@ -136,17 +155,20 @@ fn decode(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
 /// multiplied by the screen's scale; the middle is kept when the shape
 /// differs, never stretched), corners rounded by `radius`
 pub fn prepare_media(bytes: &[u8], width: u32, height: u32, radius: f32) -> anyhow::Result<SharedPixelBuffer<Rgba8Pixel>> {
-    let img = decode(bytes)?;
+    use image::GenericImageView;
     let (width, height) = (width.clamp(1, 2048), height.clamp(1, 2048));
-    // the part of the picture with the box's shape
-    let (iw, ih) = (img.width().max(1), img.height().max(1));
-    let (cw, ch) = if iw as u64 * height as u64 > ih as u64 * width as u64 {
-        (((ih as u64 * width as u64) / height as u64).max(1) as u32, ih)
-    } else {
-        (iw, ((iw as u64 * height as u64) / width as u64).max(1) as u32)
-    };
-    let img = img.crop_imm((iw - cw) / 2, (ih - ch) / 2, cw, ch);
-    let small = img.resize_exact(width, height, FilterType::Triangle).to_rgba8();
+    let small = one_of_few(|| -> anyhow::Result<image::RgbaImage> {
+        let img = decode(bytes)?;
+        // the part of the picture with the box's shape, read in place
+        let (iw, ih) = (img.width().max(1), img.height().max(1));
+        let (cw, ch) = if iw as u64 * height as u64 > ih as u64 * width as u64 {
+            (((ih as u64 * width as u64) / height as u64).max(1) as u32, ih)
+        } else {
+            (iw, ((iw as u64 * height as u64) / width as u64).max(1) as u32)
+        };
+        let part = img.view((iw - cw) / 2, (ih - ch) / 2, cw, ch);
+        Ok(image::imageops::resize(&*part, width, height, FilterType::Triangle))
+    })?;
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
     let (w, h) = (width as f32, height as f32);
     let r = radius.min(w / 2.0).min(h / 2.0);
@@ -164,7 +186,7 @@ pub fn prepare_media(bytes: &[u8], width: u32, height: u32, radius: f32) -> anyh
 
 /// A server emoji: at most `side` pixels each way, its shape kept
 pub fn prepare_fit(bytes: &[u8], side: u32) -> anyhow::Result<SharedPixelBuffer<Rgba8Pixel>> {
-    let small = decode(bytes)?.resize(side, side, FilterType::CatmullRom).to_rgba8();
+    let small = one_of_few(|| decode(bytes).map(|i| i.resize(side, side, FilterType::CatmullRom).to_rgba8()))?;
     Ok(SharedPixelBuffer::clone_from_slice(small.as_raw(), small.width(), small.height()))
 }
 

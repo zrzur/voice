@@ -18,7 +18,13 @@ pub enum GatewayEvent {
 }
 
 /// Runs until the receiver side is dropped or the session is refused.
-pub async fn run(ws: String, token: String, out: mpsc::UnboundedSender<GatewayEvent>) {
+/// `send`: frames for the server (typing); dropped while offline.
+pub async fn run(
+    ws: String,
+    token: String,
+    out: mpsc::UnboundedSender<GatewayEvent>,
+    mut send: mpsc::UnboundedReceiver<Value>,
+) {
     let url = format!(
         "{ws}/?version=1&format=json&ready=users&ready=servers&ready=channels&ready=members&ready=voice_states"
     );
@@ -26,7 +32,7 @@ pub async fn run(ws: String, token: String, out: mpsc::UnboundedSender<GatewayEv
     let mut refused = 0u32;
     loop {
         let mut was_ready = false;
-        match once(&url, &token, &out, &mut was_ready).await {
+        match once(&url, &token, &out, &mut send, &mut was_ready).await {
             // one refusal may come from a restarting server; two in a row is real
             Ok(Stop::SignedOut) => {
                 refused += 1;
@@ -35,7 +41,12 @@ pub async fn run(ws: String, token: String, out: mpsc::UnboundedSender<GatewayEv
                     return;
                 }
             }
-            Ok(Stop::Closed) => refused = 0,
+            Ok(Stop::Closed) => {
+                refused = 0;
+                if out.is_closed() {
+                    return;
+                }
+            }
             Err(error) => log::warn!("events socket: {error:#}"),
         }
         if out.send(GatewayEvent::Offline).is_err() {
@@ -72,6 +83,7 @@ async fn once(
     url: &str,
     token: &str,
     out: &mpsc::UnboundedSender<GatewayEvent>,
+    send: &mut mpsc::UnboundedReceiver<Value>,
     was_ready: &mut bool,
 ) -> anyhow::Result<Stop> {
     let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
@@ -83,8 +95,17 @@ async fn once(
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     ping.tick().await;
     let mut last_answer = tokio::time::Instant::now();
+    // what piled up while offline is old news ("typing" from a minute ago)
+    while send.try_recv().is_ok() {}
     loop {
         tokio::select! {
+            // (no more senders: this branch just stops; the rest goes on)
+            Some(frame) = send.recv() => {
+                tx.send(Message::text(frame.to_string())).await?;
+            }
+            // signed out or the account changed: nobody listens any more,
+            // so this socket closes at once (it would stay open otherwise)
+            _ = out.closed() => return Ok(Stop::Closed),
             _ = ping.tick() => {
                 if last_answer.elapsed() > Duration::from_secs(60) {
                     anyhow::bail!("no answer from the events server");
