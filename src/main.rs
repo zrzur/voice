@@ -1579,6 +1579,11 @@ thread_local! {
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,zrzur_voice=info")).init();
+    // already running (Windows): that copy shows its window, this one ends
+    if !reopen::first_copy() {
+        log::info!("already running: showing that window");
+        return Ok(());
+    }
     // two TLS backends get linked in by the libraries; use one
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -1800,6 +1805,13 @@ fn main() -> anyhow::Result<()> {
                     if !ui.window().is_visible() {
                         let _ = ui.show();
                     }
+                    // opened again while the window was behind others or
+                    // minimised: bring it to the front
+                    use slint::winit_030::WinitWindowAccessor;
+                    ui.window().with_winit_window(|w| {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    });
                 }
             });
         });
