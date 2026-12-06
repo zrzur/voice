@@ -11,6 +11,7 @@ use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -67,10 +68,17 @@ pub struct Call {
     pub channel: String,
     room: Arc<Room>,
     mic: LocalAudioTrack,
-    _engine: audio::Engine,
+    engine: Option<audio::Engine>,
+    /// Where the microphone's frames go (for a new engine on a device change)
+    frames: mpsc::Sender<Vec<i16>>,
+    /// This call's number among the people heard (see `audio::Peer`)
+    tag: u64,
     tasks: Vec<JoinHandle<()>>,
     shared: Arc<Shared>,
 }
+
+/// Numbers the calls of this run (0 is "no call")
+static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 
 pub struct Devices {
     pub input: String,
@@ -106,6 +114,8 @@ fn subscribe_if_voice(publication: &RemoteTrackPublication) {
 }
 
 impl Call {
+    // the join's parts, each from a different place in the controller
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         channel: String,
         url: &str,
@@ -130,6 +140,7 @@ impl Call {
         // join first, then add the microphone only if this room lets you
         // speak: in a listen-only room (no Speak, server mute, the audience
         // of a stage) the call still works and you hear everyone
+        let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
         let (room, mut room_events) = Room::connect(url, token, options).await?;
         let room = Arc::new(room);
         let rights = room.local_participant().permission();
@@ -154,7 +165,7 @@ impl Call {
             }
         });
 
-        let engine = audio::start(shared.clone(), devices.input, devices.output, frame_tx);
+        let engine = audio::start(shared.clone(), devices.input, devices.output, frame_tx.clone());
 
         // people already in the room
         for (_, p) in room.remote_participants() {
@@ -181,7 +192,7 @@ impl Call {
                                 continue;
                             }
                             let id = participant.identity().as_str().to_string();
-                            shared.add_peer(&id, volumes.get(&id).copied().unwrap_or(1.0));
+                            shared.add_call_peer(tag, &id, volumes.get(&id).copied().unwrap_or(1.0));
                             let s = shared.clone();
                             let who = id.clone();
                             let reader = tokio::spawn(async move {
@@ -200,7 +211,7 @@ impl Call {
                                 if let Some(r) = readers.remove(&id) {
                                     r.abort();
                                 }
-                                shared.remove_peer(&id);
+                                shared.remove_call_peer(tag, &id);
                             }
                         }
                         RoomEvent::ParticipantDisconnected(participant) => {
@@ -208,7 +219,7 @@ impl Call {
                             if let Some(r) = readers.remove(&id) {
                                 r.abort();
                             }
-                            shared.remove_peer(&id);
+                            shared.remove_call_peer(tag, &id);
                         }
                         RoomEvent::ActiveSpeakersChanged { speakers } => {
                             let ids = speakers.iter().map(|p| p.identity().as_str().to_string()).collect();
@@ -241,7 +252,31 @@ impl Call {
             })
         };
 
-        Ok(Self { channel, room, mic, _engine: engine, tasks: vec![feeder, watcher], shared })
+        Ok(Self {
+            channel,
+            room,
+            mic,
+            engine: Some(engine),
+            frames: frame_tx,
+            tag,
+            tasks: vec![feeder, watcher],
+            shared,
+        })
+    }
+
+    /// Stop the microphone and speakers and forget this call's people now
+    /// (the room may take a moment longer to close).
+    pub fn stop_audio(&mut self) {
+        self.engine = None;
+        self.shared.clear_call_peers(self.tag);
+    }
+
+    /// Another microphone or speakers, in the call: only the devices are
+    /// opened again (the call, and what others see, stays as it is).
+    pub fn set_devices(&mut self, devices: Devices) {
+        // the old streams close before the new ones open
+        self.engine = None;
+        self.engine = Some(audio::start(self.shared.clone(), devices.input, devices.output, self.frames.clone()));
     }
 
     /// Mute shows as muted to everyone (the track stops sending).
@@ -255,9 +290,17 @@ impl Call {
 
     pub async fn leave(self) {
         let _ = self.room.close().await;
+        // the rest happens in drop
+    }
+}
+
+/// A call that ends in any way (left, a join no longer wanted, a leave that
+/// took too long) stops its tasks and devices and forgets only its own people.
+impl Drop for Call {
+    fn drop(&mut self) {
         for t in &self.tasks {
             t.abort();
         }
-        self.shared.clear_peers();
+        self.stop_audio();
     }
 }

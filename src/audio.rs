@@ -8,16 +8,22 @@
 //! The mix is also given to the echo canceller as the far-end signal.
 //!
 //! Streams only exist while in a call: nothing runs when idle.
+//!
+//! The device callbacks never wait for a lock held by slow work: the
+//! microphone callback only mixes to mono, resamples and hands 10 ms frames
+//! to the cleaning thread; the speaker callback hands what it played to the
+//! same thread for the echo canceller through a queue. A device that breaks
+//! (unplugged) is opened again, falling back to the system default.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use livekit::webrtc::native::apm::AudioProcessingModule;
 use deep_filter_rt::tract::DfTract;
+use livekit::webrtc::native::apm::AudioProcessingModule;
 use ndarray::Array2;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const RATE: u32 = 48_000;
@@ -41,6 +47,20 @@ const CATCH_UP_ABOVE: usize = 4;
 const PTT_RELEASE_MS: u128 = 200;
 /// Your own voice in the settings test (never a real person's id)
 const LOOPBACK: &str = "\u{0}loopback";
+/// Bits of `Shared::device_trouble`: a device that is not working now
+pub const MIC_DOWN: u8 = 1;
+pub const SPEAKERS_DOWN: u8 = 2;
+/// Microphone frames waiting for the cleaning thread (200 ms): if it ever
+/// falls behind, new audio is dropped instead of the delay growing
+const RAW_QUEUE: usize = 20;
+/// What the speakers played, waiting for the echo canceller (500 ms)
+const FAR_QUEUE: usize = 50;
+/// How often the audio thread looks after its devices
+const WATCH: Duration = Duration::from_millis(500);
+/// A device that could not be opened is tried again every 4 × WATCH (2 s)
+const RETRY_EVERY: u32 = 4;
+/// Peers not tied to a call (your test voice, the test sound)
+const NO_CALL: u64 = 0;
 
 struct Apm(AudioProcessingModule);
 // The module is only used behind a mutex; WebRTC's APM is thread-safe for
@@ -50,6 +70,9 @@ unsafe impl Send for Apm {}
 pub struct Peer {
     buf: VecDeque<i16>,
     pub gain: f32,
+    /// The call this person was heard in: leaving one call (or a join that
+    /// came too late) never removes the people of the next one
+    call: u64,
     /// Playing (enough audio was waiting), or waiting to start again
     playing: bool,
     /// Playout delay in frames (see START_TARGET)
@@ -61,10 +84,11 @@ pub struct Peer {
 }
 
 impl Peer {
-    fn new(gain: f32) -> Self {
+    fn new(call: u64, gain: f32) -> Self {
         Self {
             buf: VecDeque::with_capacity(MAX_PEER_BUFFER),
             gain,
+            call,
             playing: false,
             target: START_TARGET,
             calm: 0,
@@ -162,6 +186,8 @@ pub struct Shared {
     out_gain: AtomicU32,
     peers: Mutex<HashMap<String, Peer>>,
     apm: Mutex<Option<Apm>>,
+    /// MIC_DOWN / SPEAKERS_DOWN: a device that could not be opened or broke
+    device_trouble: AtomicU8,
 }
 
 impl Shared {
@@ -183,11 +209,35 @@ impl Shared {
             out_gain: AtomicU32::new(1f32.to_bits()),
             peers: Mutex::new(HashMap::new()),
             apm: Mutex::new(None),
+            device_trouble: AtomicU8::new(0),
         })
     }
 
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// MIC_DOWN / SPEAKERS_DOWN while a device is not working
+    pub fn device_trouble(&self) -> u8 {
+        self.device_trouble.load(Ordering::Relaxed)
+    }
+
+    /// The AI level on or off. Off also frees a model that finished loading
+    /// after it was turned off (the microphone frees the one it holds).
+    pub fn set_ai(&self, on: bool) {
+        self.deep.store(on, Ordering::Relaxed);
+        if !on {
+            self.deep_model.lock().take();
+        }
+    }
+
+    /// What the speakers played (10 ms), for the echo canceller. Only the
+    /// microphone's cleaning thread calls this: the speaker callback never
+    /// waits for the processing lock.
+    fn far_end(&self, block: &mut [i16; FRAME]) {
+        if let Some(apm) = self.apm.lock().as_mut() {
+            let _ = apm.0.process_reverse_stream(block, RATE as i32, 1);
+        }
     }
 
     pub fn set_volumes(&self, mic: f32, out: f32) {
@@ -265,15 +315,47 @@ impl Shared {
     }
 
     pub fn add_peer(&self, id: &str, gain: f32) {
-        self.peers.lock().insert(id.to_string(), Peer::new(gain));
+        self.add_call_peer(NO_CALL, id, gain);
     }
 
     pub fn remove_peer(&self, id: &str) {
         self.peers.lock().remove(id);
     }
 
-    pub fn clear_peers(&self) {
-        self.peers.lock().clear();
+    /// A person heard in the call `call` (see `Peer::call`)
+    pub fn add_call_peer(&self, call: u64, id: &str, gain: f32) {
+        // made outside the lock: the speaker callback takes it every 10 ms
+        let peer = Peer::new(call, gain);
+        self.peers.lock().insert(id.to_string(), peer);
+    }
+
+    /// Stop hearing a person, if still from the call `call`
+    pub fn remove_call_peer(&self, call: u64, id: &str) {
+        let removed = {
+            let mut peers = self.peers.lock();
+            if peers.get(id).is_some_and(|p| p.call == call) {
+                peers.remove(id)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    /// Everyone heard in the call `call` (it ended), nobody else
+    pub fn clear_call_peers(&self, call: u64) {
+        let mut gone = Vec::new();
+        {
+            let mut peers = self.peers.lock();
+            let ids: Vec<String> = peers.iter().filter(|(_, p)| p.call == call).map(|(id, _)| id.clone()).collect();
+            for id in ids {
+                if let Some(p) = peers.remove(&id) {
+                    gone.push(p);
+                }
+            }
+        }
+        // their buffers are freed outside the lock
+        drop(gone);
     }
 
     pub fn set_gain(&self, id: &str, gain: f32) {
@@ -405,19 +487,27 @@ pub fn output_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn find_device(input: bool, name: &str) -> Option<cpal::Device> {
+/// The device chosen by name, if it is there now
+fn named_device(input: bool, name: &str) -> Option<cpal::Device> {
+    if name.is_empty() {
+        return None;
+    }
     let host = cpal::default_host();
-    if !name.is_empty() {
-        let mut devices = if input { host.input_devices().ok()?.collect::<Vec<_>>() } else { host.output_devices().ok()?.collect() };
-        if let Some(i) = devices.iter().position(|d| d.description().is_ok_and(|x| x.name() == name)) {
-            return Some(devices.swap_remove(i));
-        }
+    let mut devices: Vec<_> = if input { host.input_devices().ok()?.collect() } else { host.output_devices().ok()?.collect() };
+    let i = devices.iter().position(|d| d.description().is_ok_and(|x| x.name() == name))?;
+    Some(devices.swap_remove(i))
+}
+
+/// The chosen device, or the system default when none is chosen or the
+/// chosen one is not there (unplugged). The `bool`: the default was taken
+/// although another device was chosen.
+fn find_device(input: bool, name: &str) -> Option<(cpal::Device, bool)> {
+    if let Some(d) = named_device(input, name) {
+        return Some((d, false));
     }
-    if input {
-        host.default_input_device()
-    } else {
-        host.default_output_device()
-    }
+    let host = cpal::default_host();
+    let d = if input { host.default_input_device() } else { host.default_output_device() }?;
+    Some((d, !name.is_empty()))
 }
 
 /// The device's own config at 48 kHz when it can do it (no resampling at
@@ -472,21 +562,131 @@ pub fn start(
 ) -> Engine {
     let (stop, stopped) = std_mpsc::channel::<()>();
     crate::memory::AUDIO_RUNNING.fetch_add(1, Ordering::Relaxed);
-    std::thread::Builder::new()
+    let on_error = shared.clone();
+    let spawned = std::thread::Builder::new()
         .name("audio".into())
-        .spawn(move || {
-            let mic = open_input(&shared, &input, frames)
-                .map_err(|e| log::error!("microphone: {e:#}"))
-                .ok();
-            let spk = open_output(&shared, &output).map_err(|e| log::error!("speakers: {e:#}")).ok();
-            let _ = stopped.recv();
-            drop(mic);
-            drop(spk);
-            shared.level.store(0, Ordering::Relaxed);
-            shared.speaking.store(false, Ordering::Relaxed);
-        })
-        .expect("audio thread");
+        .spawn(move || run_devices(&shared, &input, &output, &frames, &stopped));
+    if let Err(e) = spawned {
+        log::error!("audio thread: {e}");
+        on_error.device_trouble.store(MIC_DOWN | SPEAKERS_DOWN, Ordering::Relaxed);
+    }
     Engine { stop }
+}
+
+/// One device's stream, as the audio thread looks after it
+struct Side {
+    stream: Option<cpal::Stream>,
+    /// Set by the stream's error callback: the device is gone, open again
+    broken: Arc<AtomicBool>,
+    /// The system default is open although another device was chosen (it
+    /// was not there): switch to the chosen one once it is back
+    fallback: bool,
+}
+
+impl Side {
+    fn closed() -> Self {
+        Self { stream: None, broken: Arc::new(AtomicBool::new(false)), fallback: false }
+    }
+
+    /// Should the stream be (re)opened now? `retry`: a slow check is due
+    /// (every 2 s); `chosen_back`: asks whether the chosen device is there.
+    fn needs_opening(&self, retry: bool, chosen_back: impl FnOnce() -> bool) -> bool {
+        should_open(self.stream.is_some(), self.broken.load(Ordering::Relaxed), self.fallback, retry, chosen_back)
+    }
+}
+
+/// A device's stream is opened (again) when: it is not open (on the slow
+/// check, every 2 s), it broke (at once), or the system default stands in
+/// for the chosen device and that one is back (on the slow check).
+fn should_open(open: bool, broken: bool, fallback: bool, retry: bool, chosen_back: impl FnOnce() -> bool) -> bool {
+    if !open {
+        return retry;
+    }
+    broken || (fallback && retry && chosen_back())
+}
+
+/// Which stream errors mean the stream is dead and has to be made again.
+/// A glitch (xrun), a route change cpal followed by itself (the default
+/// device changed) or a refused real-time priority keep the stream.
+fn stream_is_dead(kind: cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied)
+}
+
+fn on_stream_error(what: &'static str, broken: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |e| {
+        if stream_is_dead(e.kind()) {
+            log::warn!("{what} stream: {e}; opening it again");
+            broken.store(true, Ordering::Relaxed);
+        } else {
+            log::debug!("{what} stream: {e}");
+        }
+    }
+}
+
+/// Open a side, keeping `device_trouble` (and the log) up to date.
+fn open_side(
+    shared: &Shared,
+    bit: u8,
+    what: &str,
+    open: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<(cpal::Stream, bool)>,
+) -> Side {
+    let broken = Arc::new(AtomicBool::new(false));
+    match open(broken.clone()) {
+        Ok((stream, fallback)) => {
+            if shared.device_trouble.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+                log::info!("{what}: working again");
+            }
+            Side { stream: Some(stream), broken, fallback }
+        }
+        Err(e) => {
+            // said once, not on every retry
+            if shared.device_trouble.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                log::error!("{what}: {e:#}");
+            }
+            Side { stream: None, broken, fallback: false }
+        }
+    }
+}
+
+/// The audio thread: open both devices, then every 500 ms open again the
+/// one that broke, retry one that could not be opened (every 2 s), and go
+/// back to the chosen device once it is plugged in again.
+fn run_devices(
+    shared: &Arc<Shared>,
+    input: &str,
+    output: &str,
+    frames: &mpsc::Sender<Vec<i16>>,
+    stopped: &std_mpsc::Receiver<()>,
+) {
+    // what the speakers play goes to the echo canceller through this queue
+    let (far_tx, far_rx) = std_mpsc::sync_channel::<[i16; FRAME]>(FAR_QUEUE);
+    let far_rx = Arc::new(Mutex::new(far_rx));
+    let (mut mic, mut spk) = (Side::closed(), Side::closed());
+    let mut ticks = 0u32;
+    loop {
+        let retry = ticks.is_multiple_of(RETRY_EVERY);
+        if mic.needs_opening(retry, || named_device(true, input).is_some()) {
+            // the old stream (and its cleaning thread) goes first: never
+            // two streams on one device
+            drop(mic.stream.take());
+            mic = open_side(shared, MIC_DOWN, "microphone", |broken| {
+                open_input(shared, input, frames.clone(), far_rx.clone(), broken)
+            });
+        }
+        if spk.needs_opening(retry, || named_device(false, output).is_some()) {
+            drop(spk.stream.take());
+            spk = open_side(shared, SPEAKERS_DOWN, "speakers", |broken| open_output(shared, output, far_tx.clone(), broken));
+        }
+        match stopped.recv_timeout(WATCH) {
+            Err(std_mpsc::RecvTimeoutError::Timeout) => ticks = ticks.wrapping_add(1),
+            _ => break,
+        }
+    }
+    drop(mic);
+    drop(spk);
+    shared.device_trouble.store(0, Ordering::Relaxed);
+    shared.level.store(0, Ordering::Relaxed);
+    shared.speaking.store(false, Ordering::Relaxed);
 }
 
 /// 20 ms device buffers (Opus' own frame length) instead of the system's
@@ -648,49 +848,83 @@ impl MicChain {
     }
 }
 
-fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) -> anyhow::Result<cpal::Stream> {
-    let device = find_device(true, name).ok_or_else(|| anyhow::anyhow!("no microphone"))?;
+/// Device audio of any size, channel count and rate in; 10 ms mono frames
+/// at 48 kHz out. Runs in the microphone callback: after the first calls
+/// (its buffers have grown to the device's size) it allocates nothing.
+struct MicFramer {
+    channels: usize,
+    resampler: Resampler,
+    mono: Vec<f32>,
+    resampled: Vec<f32>,
+}
+
+impl MicFramer {
+    fn new(channels: usize, rate: u32) -> Self {
+        Self {
+            channels: channels.max(1),
+            resampler: Resampler::new(rate, RATE),
+            mono: Vec::with_capacity(8192),
+            resampled: Vec::with_capacity(16384),
+        }
+    }
+
+    fn push(&mut self, data: &[f32], mut out: impl FnMut([f32; FRAME])) {
+        self.mono.clear();
+        let channels = self.channels;
+        self.mono.extend(data.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+        self.resampler.run(&self.mono, &mut self.resampled);
+        let whole = self.resampled.len() / FRAME * FRAME;
+        for frame in self.resampled[..whole].as_chunks::<FRAME>().0 {
+            out(*frame);
+        }
+        self.resampled.drain(..whole);
+    }
+}
+
+type FarQueue = Arc<Mutex<std_mpsc::Receiver<[i16; FRAME]>>>;
+
+/// Open the microphone; the `bool`: the system default was taken because
+/// the chosen one is not there.
+fn open_input(
+    shared: &Arc<Shared>,
+    name: &str,
+    frames: mpsc::Sender<Vec<i16>>,
+    far: FarQueue,
+    broken: Arc<AtomicBool>,
+) -> anyhow::Result<(cpal::Stream, bool)> {
+    let (device, fallback) = find_device(true, name).ok_or_else(|| anyhow::anyhow!("no microphone"))?;
     let supported = best_config(&device, true)?;
     log::info!("microphone: {:?} {:?}", device.description().map(|d| d.name().to_string()), supported);
     let format = supported.sample_format();
     let config = steady_config(&supported);
-    let channels = config.channels as usize;
-    let mut resampler = Resampler::new(config.sample_rate, RATE);
-    let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    let mut framer = MicFramer::new(config.channels as usize, config.sample_rate);
     shared.load_deep();
 
     // The device's callback only mixes to mono and resamples; the cleaning
     // (WebRTC, RNNoise, DeepFilterNet: up to a few ms per 10 ms) runs on its
     // own thread, so a slow moment there never makes the device drop audio.
     // The thread ends when the stream (and with it this sender) is dropped.
-    // bounded (~200 ms): if the cleaning ever falls behind, new audio is
-    // dropped instead of the delay growing without end
-    let (raw_tx, raw_rx) = std_mpsc::sync_channel::<Vec<f32>>(20);
+    let (raw_tx, raw_rx) = std_mpsc::sync_channel::<[f32; FRAME]>(RAW_QUEUE);
     {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("mic-clean".into())
-            .spawn(move || clean_mic(&shared, &raw_rx, &frames))
+            .spawn(move || clean_mic(&shared, &raw_rx, &frames, &far))
             .map_err(|e| anyhow::anyhow!("microphone thread: {e}"))?;
     }
 
+    // never waits: a full queue drops the frame
     let mut handle = move |data: &[f32]| {
-        mono.clear();
-        for chunk in data.chunks(channels) {
-            mono.push(chunk.iter().sum::<f32>() / channels as f32);
-        }
-        let mut out = Vec::with_capacity(mono.len() * 2 + 64);
-        resampler.run(&mono, &mut out);
-        if !out.is_empty() {
-            let _ = raw_tx.try_send(out);
-        }
+        framer.push(data, |frame| {
+            let _ = raw_tx.try_send(frame);
+        })
     };
 
-    let err = |e| log::warn!("microphone stream: {e}");
+    let err = on_stream_error("microphone", broken);
     let stream = match format {
         cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(config, move |d, _| handle(d), err, None)?,
         cpal::SampleFormat::I16 => {
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(8192);
             device.build_input_stream::<i16, _, _>(
                 config,
                 move |d, _| {
@@ -705,62 +939,77 @@ fn open_input(shared: &Arc<Shared>, name: &str, frames: mpsc::Sender<Vec<i16>>) 
         other => anyhow::bail!("microphone format {other:?} is not supported"),
     };
     stream.play()?;
-    Ok(stream)
+    Ok((stream, fallback))
 }
 
 /// The microphone's cleaning thread: 10 ms frames, cleaned, at your volume,
 /// measured for the meter, silenced when muted, then sent to the call.
-fn clean_mic(shared: &Arc<Shared>, raw: &std_mpsc::Receiver<Vec<f32>>, frames: &mpsc::Sender<Vec<i16>>) {
-    let mut pending: Vec<f32> = Vec::with_capacity(4096);
-    let mut last_voice = Instant::now() - std::time::Duration::from_secs(10);
+fn clean_mic(
+    shared: &Arc<Shared>,
+    raw: &std_mpsc::Receiver<[f32; FRAME]>,
+    frames: &mpsc::Sender<Vec<i16>>,
+    far: &FarQueue,
+) {
+    let mut last_voice = Instant::now() - Duration::from_secs(10);
     // push to talk lets go a moment after the key: the cleaning is up to
     // 30 ms behind the key, and the last syllable often comes as you let go
-    let mut ptt_seen = Instant::now() - std::time::Duration::from_secs(10);
+    let mut ptt_seen = Instant::now() - Duration::from_secs(10);
     let mut chain = MicChain::new();
     while let Ok(samples) = raw.recv() {
-        pending.extend_from_slice(&samples);
-        while pending.len() >= FRAME {
-            let mut frame: Vec<i16> = pending.drain(..FRAME).map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
-            chain.clean(shared, &mut frame);
-            // your own microphone volume (Settings), after the cleaning
-            let gain = f32::from_bits(shared.mic_gain.load(Ordering::Relaxed));
-            if gain != 1.0 {
-                for s in frame.iter_mut() {
-                    *s = (*s as f32 * gain).clamp(-32768.0, 32767.0) as i16;
-                }
+        // what the speakers played since the last frame, for the echo
+        // canceller, before this frame is cleaned
+        {
+            let far = far.lock();
+            while let Ok(mut block) = far.try_recv() {
+                shared.far_end(&mut block);
             }
-            // level for the meter and the "you are speaking" ring
-            let rms = (frame.iter().map(|s| (*s as f32 / 32768.0).powi(2)).sum::<f32>() / FRAME as f32).sqrt();
-            shared.level.store(rms.to_bits(), Ordering::Relaxed);
-            if shared.ptt_open.load(Ordering::Relaxed) {
-                ptt_seen = Instant::now();
-            }
-            let open = shared.transmit.load(Ordering::Relaxed)
-                && !shared.deafened.load(Ordering::Relaxed)
-                && (!shared.ptt_mode.load(Ordering::Relaxed) || ptt_seen.elapsed().as_millis() < PTT_RELEASE_MS);
-            if open && rms > 0.012 {
-                last_voice = Instant::now();
-            }
-            shared.speaking.store(open && last_voice.elapsed().as_millis() < 300, Ordering::Relaxed);
-            if !open {
-                frame.iter_mut().for_each(|s| *s = 0);
-            }
-            if shared.loopback.load(Ordering::Relaxed) {
-                shared.push_peer(LOOPBACK, &frame);
-            }
-            // never wait here either: a full queue drops a frame
-            let _ = frames.try_send(frame);
         }
+        let mut frame: Vec<i16> = samples.iter().map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
+        chain.clean(shared, &mut frame);
+        // your own microphone volume (Settings), after the cleaning
+        let gain = f32::from_bits(shared.mic_gain.load(Ordering::Relaxed));
+        if gain != 1.0 {
+            for s in frame.iter_mut() {
+                *s = (*s as f32 * gain).clamp(-32768.0, 32767.0) as i16;
+            }
+        }
+        // level for the meter and the "you are speaking" ring
+        let rms = (frame.iter().map(|s| (*s as f32 / 32768.0).powi(2)).sum::<f32>() / FRAME as f32).sqrt();
+        shared.level.store(rms.to_bits(), Ordering::Relaxed);
+        if shared.ptt_open.load(Ordering::Relaxed) {
+            ptt_seen = Instant::now();
+        }
+        let open = shared.transmit.load(Ordering::Relaxed)
+            && !shared.deafened.load(Ordering::Relaxed)
+            && (!shared.ptt_mode.load(Ordering::Relaxed) || ptt_seen.elapsed().as_millis() < PTT_RELEASE_MS);
+        if open && rms > 0.012 {
+            last_voice = Instant::now();
+        }
+        shared.speaking.store(open && last_voice.elapsed().as_millis() < 300, Ordering::Relaxed);
+        if !open {
+            frame.iter_mut().for_each(|s| *s = 0);
+        }
+        if shared.loopback.load(Ordering::Relaxed) {
+            shared.push_peer(LOOPBACK, &frame);
+        }
+        // never wait here either: a full queue drops a frame
+        let _ = frames.try_send(frame);
     }
 }
 
-fn open_output(shared: &Arc<Shared>, name: &str) -> anyhow::Result<cpal::Stream> {
-    let device = find_device(false, name).ok_or_else(|| anyhow::anyhow!("no speakers"))?;
+/// Open the speakers; the `bool` as for `open_input`.
+fn open_output(
+    shared: &Arc<Shared>,
+    name: &str,
+    far: std_mpsc::SyncSender<[i16; FRAME]>,
+    broken: Arc<AtomicBool>,
+) -> anyhow::Result<(cpal::Stream, bool)> {
+    let (device, fallback) = find_device(false, name).ok_or_else(|| anyhow::anyhow!("no speakers"))?;
     let supported = best_config(&device, false)?;
     log::info!("speakers: {:?} {:?}", device.description().map(|d| d.name().to_string()), supported);
     let format = supported.sample_format();
     let config = steady_config(&supported);
-    let channels = config.channels as usize;
+    let channels = (config.channels as usize).max(1);
     let mut resampler = Resampler::new(RATE, config.sample_rate);
     let mut ready: VecDeque<f32> = VecDeque::with_capacity(8192);
     let mut resampled: Vec<f32> = Vec::with_capacity(4096);
@@ -775,10 +1024,9 @@ fn open_output(shared: &Arc<Shared>, name: &str) -> anyhow::Result<cpal::Stream>
             if shared.deafened.load(Ordering::Relaxed) {
                 block.fill(0);
             }
-            if let Some(apm) = shared.apm.lock().as_mut() {
-                let mut far = block;
-                let _ = apm.0.process_reverse_stream(&mut far, RATE as i32, 1);
-            }
+            // to the echo canceller, without waiting (it runs on the
+            // microphone's thread); a full queue drops the block
+            let _ = far.try_send(block);
             for (f, s) in block_f.iter_mut().zip(block.iter()) {
                 *f = *s as f32 / 32768.0;
             }
@@ -792,11 +1040,11 @@ fn open_output(shared: &Arc<Shared>, name: &str) -> anyhow::Result<cpal::Stream>
         }
     };
 
-    let err = |e| log::warn!("speaker stream: {e}");
+    let err = on_stream_error("speaker", broken);
     let stream = match format {
         cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(config, move |d, _| fill(d), err, None)?,
         cpal::SampleFormat::I16 => {
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(8192);
             device.build_output_stream::<i16, _, _>(
                 config,
                 move |d: &mut [i16], _| {
@@ -813,7 +1061,7 @@ fn open_output(shared: &Arc<Shared>, name: &str) -> anyhow::Result<cpal::Stream>
         other => anyhow::bail!("speaker format {other:?} is not supported"),
     };
     stream.play()?;
-    Ok(stream)
+    Ok((stream, fallback))
 }
 
 #[cfg(test)]
@@ -961,6 +1209,102 @@ mod tests {
         assert_eq!(shared.peers.lock()["a"].buf.len(), MAX_PEER_BUFFER);
     }
 
+    /// Leaving one call (or a join that finished too late) forgets only the
+    /// people of that call: the next call, the test voice stay audible.
+    #[test]
+    fn leaving_a_call_keeps_the_next_ones_people() {
+        let shared = Shared::new();
+        shared.add_call_peer(1, "old", 1.0);
+        shared.add_call_peer(2, "new", 1.0);
+        shared.add_peer("\u{0}loopback", 1.0);
+        // the old call's watcher removing someone who is now in the new call
+        shared.add_call_peer(2, "both", 1.0);
+        shared.remove_call_peer(1, "both");
+        shared.clear_call_peers(1);
+        let peers = shared.peers.lock();
+        assert!(!peers.contains_key("old"));
+        assert!(peers.contains_key("new") && peers.contains_key("both") && peers.contains_key("\u{0}loopback"));
+    }
+
+    /// The microphone callback's framing: any device buffer size, stereo,
+    /// 44.1 kHz in; whole 10 ms frames at 48 kHz out, nothing lost.
+    #[test]
+    fn mic_framer_makes_whole_frames() {
+        let mut framer = MicFramer::new(2, 44_100);
+        let mut frames = 0usize;
+        let mut level_ok = true;
+        // 1 s of stereo audio, in odd buffer sizes (a device's "about 10 ms")
+        let mut fed = 0usize;
+        for size in [441usize, 512, 300, 1024, 77].iter().cycle() {
+            if fed >= 44_100 {
+                break;
+            }
+            let n = (*size).min(44_100 - fed);
+            let data: Vec<f32> = std::iter::repeat_n([0.25f32, 0.75], n).flatten().collect();
+            framer.push(&data, |f| {
+                frames += 1;
+                // left and right averaged (after the resampler's start)
+                if frames > 2 {
+                    level_ok &= f.iter().all(|s| (*s - 0.5).abs() < 1e-2);
+                }
+            });
+            fed += n;
+        }
+        // 48 000 samples out, less the resampler's look-ahead: 99 or 100 frames
+        assert!((99..=100).contains(&frames), "{frames} frames");
+        assert!(level_ok);
+        assert!(framer.resampled.len() < FRAME);
+        // 48 kHz mono: straight through, frame by frame
+        let mut same = MicFramer::new(1, RATE);
+        let mut n = 0;
+        same.push(&[0.1f32; FRAME * 3 + 5], |_| n += 1);
+        assert_eq!((n, same.resampled.len()), (3, 5));
+    }
+
+    #[test]
+    fn only_dead_streams_are_opened_again() {
+        use cpal::ErrorKind as K;
+        for kind in [K::DeviceNotAvailable, K::StreamInvalidated, K::BackendError, K::HostUnavailable] {
+            assert!(stream_is_dead(kind), "{kind:?}");
+        }
+        for kind in [K::Xrun, K::DeviceChanged, K::RealtimeDenied] {
+            assert!(!stream_is_dead(kind), "{kind:?}");
+        }
+        let broken = Arc::new(AtomicBool::new(false));
+        let mut on_error = on_stream_error("test", broken.clone());
+        on_error(cpal::Error::new(K::Xrun));
+        assert!(!broken.load(Ordering::Relaxed));
+        on_error(cpal::Error::new(K::DeviceNotAvailable));
+        assert!(broken.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn devices_are_retried_and_followed_back() {
+        let never = || -> bool { panic!("the device list is not read here") };
+        // not open: tried again on the slow check only
+        assert!(!should_open(false, false, false, false, never));
+        assert!(should_open(false, false, false, true, never));
+        // open and fine: left alone, the device list not even read
+        assert!(!should_open(true, false, false, true, never));
+        assert!(!should_open(true, false, false, false, never));
+        // broke: at once, slow check or not
+        assert!(should_open(true, true, false, false, never));
+        // the default stands in: back to the chosen one when it is there
+        assert!(!should_open(true, false, true, false, never));
+        assert!(!should_open(true, false, true, true, || false));
+        assert!(should_open(true, false, true, true, || true));
+    }
+
+    #[test]
+    fn ai_off_frees_a_model_waiting_for_the_microphone() {
+        let shared = Shared::new();
+        shared.set_ai(true);
+        assert!(shared.deep.load(Ordering::Relaxed));
+        shared.set_ai(false);
+        assert!(!shared.deep.load(Ordering::Relaxed));
+        assert!(shared.deep_model.lock().is_none());
+    }
+
     #[test]
     fn gate_cuts_noise_and_keeps_voice() {
         // (voice score, sample) for each 10 ms in; what comes out 30 ms later
@@ -1001,7 +1345,7 @@ mod tests {
     fn read_wav(path: &str) -> Vec<f32> {
         let bytes = std::fs::read(path).unwrap();
         let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-        bytes[at..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+        bytes[at..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f32 / 32768.0).collect()
     }
 
     fn write_wav(path: &str, samples: &[f32]) {
@@ -1090,7 +1434,7 @@ mod tests {
                     }
                     let mut chain = MicChain::new();
                     let mut out = Vec::with_capacity(input.len());
-                    for chunk in input.chunks_exact(FRAME) {
+                    for chunk in input.as_chunks::<FRAME>().0 {
                         let mut frame: Vec<i16> = chunk.iter().map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16).collect();
                         chain.clean(&shared, &mut frame);
                         out.extend(frame.iter().map(|s| *s as f32 / 32768.0));
@@ -1174,7 +1518,7 @@ mod tests {
         for name in ["voice", "keys", "mouse", "fan", "tink", "pop"] {
             let bytes = std::fs::read(format!("{dir}/{name}.wav")).unwrap();
             let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-            let samples: Vec<f32> = bytes[at..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+            let samples: Vec<f32> = bytes[at..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f32 / 32768.0).collect();
             let mut denoise = nnnoiseless::DenoiseState::new();
             let (mut e_in, mut e_rn, mut e_df) = (0f32, 0f32, 0f32);
             let (mut t_rn, mut t_df, mut worst) = (0u128, 0u128, 0u128);
@@ -1182,7 +1526,7 @@ mod tests {
             let mut enh = Array2::<f32>::zeros((1, FRAME));
             let mut out = [0f32; FRAME];
             let frames = samples.len() / FRAME;
-            for chunk in samples.chunks_exact(FRAME) {
+            for chunk in samples.as_chunks::<FRAME>().0 {
                 e_in += energy(chunk);
                 let input: Vec<f32> = chunk.iter().map(|s| s * 32768.0).collect();
                 let t = Instant::now();
@@ -1213,13 +1557,13 @@ mod tests {
         for name in ["voice", "keys", "mouse", "fan", "tink", "pop"] {
             let bytes = std::fs::read(format!("{dir}/{name}.wav")).unwrap();
             let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-            let samples: Vec<i16> = bytes[at..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            let samples: Vec<i16> = bytes[at..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
             for loudness in [1.0f32, 0.2, 0.05] {
                 let mut denoise = nnnoiseless::DenoiseState::new();
                 let mut gate = Gate::new();
                 let mut out = [0f32; FRAME];
                 let (mut frames, mut open, mut loud, mut vad_max) = (0, 0, 0, 0f32);
-                for chunk in samples.chunks_exact(FRAME) {
+                for chunk in samples.as_chunks::<FRAME>().0 {
                     let input: Vec<f32> = chunk.iter().map(|s| *s as f32 * loudness).collect();
                     let voice = denoise.process_frame(&mut out, &input);
                     vad_max = vad_max.max(voice);

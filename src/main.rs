@@ -97,6 +97,8 @@ enum Cmd {
     PttHeld(bool),
     Tick,
     ClearError(u64),
+    /// Write the settings file (a moment after the last change)
+    SaveSettings,
     Quit,
 }
 
@@ -147,6 +149,15 @@ struct View {
 
 /// Tries to go back into a call after the connection dropped
 const MAX_REJOINS: u32 = 8;
+/// The longest a join may take before it counts as failed
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest closing a call may hold up quitting
+const QUIT_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A call closing in the background is given up after this
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Settings are written this long after the last change (a slider sends
+/// many changes while it moves)
+const SAVE_DELAY: Duration = Duration::from_millis(600);
 
 /// The keys that work anywhere, inside games too
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -259,6 +270,21 @@ struct Controller {
     handoff_number: Arc<std::sync::atomic::AtomicU64>,
     /// "Continue with Zrzur" already started by itself once
     handoff_tried: bool,
+    /// A settings write is waiting (see SAVE_DELAY)
+    save_pending: bool,
+    /// The device problems already told (audio::MIC_DOWN, SPEAKERS_DOWN)
+    device_trouble: u8,
+}
+
+/// A call ends: its sound stops at once, the room is closed in the
+/// background, so a slow or dead network never holds up the app.
+fn close_call(mut call: Call) {
+    call.stop_audio();
+    tokio::spawn(async move {
+        if tokio::time::timeout(LEAVE_TIMEOUT, call.leave()).await.is_err() {
+            log::warn!("leaving the call took too long; dropped");
+        }
+    });
 }
 
 thread_local! {
@@ -576,7 +602,7 @@ impl Controller {
         self.shared.rnnoise.store(strong, Ordering::Relaxed);
         self.shared.gate.store(strong, Ordering::Relaxed);
         let ai = self.settings.isolation >= 3 && !self.settings.high_quality;
-        self.shared.deep.store(ai, Ordering::Relaxed);
+        self.shared.set_ai(ai);
         if ai && (self.call.is_some() || self.mic_test.is_some()) {
             self.shared.load_deep();
         }
@@ -641,7 +667,7 @@ impl Controller {
         self.leaving_on_purpose = true;
         self.call_number += 1;
         if let Some(call) = self.call.take() {
-            call.leave().await;
+            close_call(call);
         }
         self.call_channel = None;
         self.call_state.clear();
@@ -748,7 +774,10 @@ impl Controller {
                         }
                     }
                 });
-                let call = Call::connect(channel.clone(), &url, &token, shared, devices, volumes, quality, etx).await?;
+                let connecting = Call::connect(channel.clone(), &url, &token, shared, devices, volumes, quality, etx);
+                let call = tokio::time::timeout(JOIN_TIMEOUT, connecting)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("The voice server did not answer. Try again."))??;
                 Ok((channel, call))
             }
             .await;
@@ -1077,14 +1106,14 @@ impl Controller {
             // a join from before a leave or another join: not wanted any more
             Cmd::Joined(number, _, result) if number != self.call_number => {
                 if let Ok(call) = result {
-                    call.leave().await;
+                    close_call(call);
                 }
             }
             Cmd::Joined(_, ch, result) => match result {
                 Ok(call) => {
                     if self.call_channel.is_none() {
                         // left while connecting
-                        call.leave().await;
+                        close_call(call);
                     } else {
                         self.call_channel = Some(ch);
                         self.call = Some(call);
@@ -1137,7 +1166,7 @@ impl Controller {
                     let on_purpose = self.leaving_on_purpose;
                     let channel = self.call_channel.clone();
                     if let Some(call) = self.call.take() {
-                        call.leave().await;
+                        close_call(call);
                     }
                     self.call_channel = None;
                     self.call_state.clear();
@@ -1189,7 +1218,7 @@ impl Controller {
                 } else {
                     self.settings.collapsed.push(id);
                 }
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::Level(name, v) => {
                 let v = if (v - 1.0).abs() < 0.03 { 1.0 } else { v.clamp(0.0, 2.0) };
@@ -1199,7 +1228,7 @@ impl Controller {
                     _ => {}
                 }
                 self.sync_audio_flags();
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::Silence(id, on) => {
                 if on {
@@ -1208,7 +1237,7 @@ impl Controller {
                     self.settings.silenced.remove(&id);
                 }
                 self.shared.set_gain(&id, self.settings.gain(&id));
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::Volume(id, v) => {
                 // moving the slider of someone you muted brings them back
@@ -1219,7 +1248,7 @@ impl Controller {
                 } else {
                     self.settings.volumes.insert(id, v);
                 }
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::OpenSettings => {
                 self.page = "settings";
@@ -1242,15 +1271,13 @@ impl Controller {
             }
             Cmd::PickInput(i) => {
                 self.settings.input = if i == 0 { String::new() } else { self.inputs.get(i - 1).cloned().unwrap_or_default() };
-                self.settings.save();
-                self.restart_audio();
-                self.sync_mic_test();
+                self.save_settings();
+                self.reopen_devices();
             }
             Cmd::PickOutput(i) => {
                 self.settings.output = if i == 0 { String::new() } else { self.outputs.get(i - 1).cloned().unwrap_or_default() };
-                self.settings.save();
-                self.restart_audio();
-                self.sync_mic_test();
+                self.save_settings();
+                self.reopen_devices();
             }
             Cmd::Option(name, on) => {
                 match name.as_str() {
@@ -1275,7 +1302,7 @@ impl Controller {
                     }
                     _ => {}
                 }
-                self.settings.save();
+                self.save_settings();
                 self.sync_audio_flags();
                 if matches!(name.as_str(), "echo" | "agc" | "high-quality") {
                     self.apply_processing();
@@ -1287,7 +1314,7 @@ impl Controller {
             }
             Cmd::Isolation(level) => {
                 self.settings.isolation = level.clamp(0, 3) as u8;
-                self.settings.save();
+                self.save_settings();
                 self.apply_processing();
             }
             Cmd::OpenLink(path) => open_link(&path),
@@ -1327,13 +1354,13 @@ impl Controller {
                         }
                     }
                     *self.keys.lock() = Keys::from_settings(&self.settings);
-                    self.settings.save();
+                    self.save_settings();
                 }
                 self.start_keys();
             }
             Cmd::ToggleOverlay => {
                 self.settings.overlay = !self.settings.overlay;
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::OverlayPick(what, i) => {
                 let i = i.clamp(0, 3) as u8;
@@ -1342,17 +1369,31 @@ impl Controller {
                     "size" => self.settings.overlay_size = i.min(2),
                     _ => {}
                 }
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::OverlayOpacity(v) => {
                 self.settings.overlay_opacity = v.clamp(0.3, 1.0);
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::PttHeld(down) => {
                 self.ptt_held = down;
                 self.sync_audio_flags();
             }
             Cmd::Tick => {
+                // a microphone or speakers that stopped working (or could
+                // not be opened): say so once, instead of a silent call
+                let trouble = self.shared.device_trouble();
+                if trouble != self.device_trouble {
+                    let new = trouble & !self.device_trouble;
+                    self.device_trouble = trouble;
+                    if new & audio::MIC_DOWN != 0 {
+                        self.show_error("Your microphone isn't working. Check that it is plugged in, or pick another in Settings.");
+                    } else if new & audio::SPEAKERS_DOWN != 0 {
+                        self.show_error("Your speakers or headset aren't working. Check that they are plugged in, or pick others in Settings.");
+                    }
+                    self.render();
+                    return true;
+                }
                 // redraw only when the local speaking ring changes (or the
                 // settings mic meter is showing)
                 let now = self.shared.speaking.load(Ordering::Relaxed);
@@ -1369,8 +1410,25 @@ impl Controller {
                     self.error.clear();
                 }
             }
+            Cmd::SaveSettings => {
+                self.save_pending = false;
+                let settings = self.settings.clone();
+                let _ = tokio::task::spawn_blocking(move || settings.save()).await;
+                return true;
+            }
             Cmd::Quit => {
+                // others see you leave now, not when the server gives up on
+                // you; a dead network holds quitting up 3 s at most
+                if let Some(mut call) = self.call.take() {
+                    call.stop_audio();
+                    if tokio::time::timeout(QUIT_LEAVE_TIMEOUT, call.leave()).await.is_err() {
+                        log::warn!("leaving the call took too long; quitting anyway");
+                    }
+                }
                 self.leave_call().await;
+                if self.save_pending {
+                    self.settings.save();
+                }
                 return false;
             }
         }
@@ -1387,6 +1445,29 @@ impl Controller {
             tokio::time::sleep(wait).await;
             let _ = tx.send(Cmd::Rejoin(ch));
         });
+    }
+
+    /// Write the settings soon, once, after a run of changes
+    fn save_settings(&mut self) {
+        if self.save_pending {
+            return;
+        }
+        self.save_pending = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_DELAY).await;
+            let _ = tx.send(Cmd::SaveSettings);
+        });
+    }
+
+    /// Open the chosen microphone and speakers: in a call only the devices
+    /// change (nobody sees you leave), in Settings the test opens again.
+    fn reopen_devices(&mut self) {
+        let devices = Devices { input: self.settings.input.clone(), output: self.settings.output.clone() };
+        match self.call.as_mut() {
+            Some(call) => call.set_devices(devices),
+            None => self.sync_mic_test(),
+        }
     }
 
     fn restart_audio(&mut self) {
@@ -1563,6 +1644,8 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     let ui = AppWindow::new()?;
+    // every part of the app talks to the controller through this
+    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_people(ModelRc::new(VecModel::<Person>::default()));
     ui.set_rows(ModelRc::new(VecModel::<Row>::default()));
@@ -1583,11 +1666,15 @@ fn main() -> anyhow::Result<()> {
             }
         });
         let w = weak.clone();
+        let quit = tx.clone();
         ui.on_close_window(move || {
             // to the tray, as closing does everywhere, and free what
             // drawing the window used
             if TRAY.with(|t| t.borrow().is_none()) {
-                let _ = slint::quit_event_loop();
+                // no tray (Linux): quit, leaving the call properly first
+                if quit.send(Cmd::Quit).is_err() {
+                    let _ = slint::quit_event_loop();
+                }
                 return;
             }
             if let Some(ui) = w.upgrade() {
@@ -1608,7 +1695,6 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     let settings = Settings::load();
     // The saved session is read after the window is up:
     // macOS may ask the user's OK first, and the window must not wait on it.
@@ -1767,6 +1853,8 @@ fn main() -> anyhow::Result<()> {
         handoff: None,
         handoff_number: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         handoff_tried: false,
+        save_pending: false,
+        device_trouble: 0,
     };
 
     runtime.spawn(async move {
@@ -1843,9 +1931,13 @@ fn main() -> anyhow::Result<()> {
         // what drawing it used while you play
         let t = tx.clone();
         ui.window().on_close_requested(move || {
-            // no tray to come back from (Linux for now): closing quits
+            // no tray to come back from (Linux for now): closing quits,
+            // leaving the call properly first
             if TRAY.with(|t| t.borrow().is_none()) {
-                let _ = slint::quit_event_loop();
+                if t.send(Cmd::Quit).is_err() {
+                    let _ = slint::quit_event_loop();
+                }
+                return slint::CloseRequestResponse::HideWindow;
             }
             let _ = t.send(Cmd::Trim);
             slint::CloseRequestResponse::HideWindow
