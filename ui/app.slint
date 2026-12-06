@@ -1787,8 +1787,16 @@ export component AppWindow inherits Window {
                         font-size: 11px;
                         wrap: word-wrap;
                     }
-                    if !ptt-allowed: Text {
+                    // only macOS has a permission to give; elsewhere (Linux)
+                    // the system lets no app listen to keys
+                    if !ptt-allowed && root.mac: Text {
                         text: "macOS asks first: System Settings → Privacy & Security → Input Monitoring → turn on Zrzur Voice.";
+                        color: Theme.accent-text;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    if !ptt-allowed && !root.mac: Text {
+                        text: "This system doesn't let Zrzur Voice listen to keys while another app is in front, so these keys can't work here yet.";
                         color: Theme.accent-text;
                         font-size: 11px;
                         wrap: word-wrap;
