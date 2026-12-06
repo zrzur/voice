@@ -293,8 +293,11 @@ component Select inherits Rectangle {
                             clicked => {
                                 root.current-index = i;
                                 root.open = false;
-                                popup.close();
+                                // before close(): closing the popup ends this
+                                // handler, and nothing after it runs (the device
+                                // was shown but never picked)
                                 root.selected(i);
+                                popup.close();
                             }
                         }
                         HorizontalLayout {
@@ -1006,10 +1009,10 @@ export component AppWindow inherits Window {
     no-frame: frameless;
     title: "Zrzur Voice";
     icon: @image-url("../assets/icon.png");
-    preferred-width: 340px;
-    preferred-height: 560px;
-    min-width: 300px;
-    min-height: 420px;
+    preferred-width: 300px;
+    preferred-height: 470px;
+    min-width: 280px;
+    min-height: 400px;
     background: Theme.bg;
     default-font-size: 13px;
 
