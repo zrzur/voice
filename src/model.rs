@@ -10,6 +10,9 @@ pub struct User {
     pub name: String,
     /// File id of the avatar; none = the default picture
     pub avatar: Option<String>,
+    /// An official Zrzur account: its default picture is the logo, from the
+    /// server, as in the web app
+    pub official: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +73,8 @@ pub struct Participant {
     pub joined_at: i64,
     pub publishing: bool,
     pub receiving: bool,
+    /// Sharing a screen now (the LIVE badge)
+    pub sharing: bool,
 }
 
 #[derive(Default)]
@@ -220,6 +225,7 @@ fn parse_participant(v: &Value) -> Option<Participant> {
         joined_at: v["joined_at"].as_i64().unwrap_or(0),
         publishing: v["is_publishing"].as_bool().unwrap_or(false),
         receiving: v["is_receiving"].as_bool().unwrap_or(true),
+        sharing: v["screensharing"].as_bool().unwrap_or(false),
     })
 }
 
@@ -327,7 +333,10 @@ impl Model {
 
     fn add_user(&mut self, v: &Value) {
         if let Some(id) = v["_id"].as_str() {
-            self.users.insert(id.to_string(), User { name: user_name(v), avatar: file_id(&v["avatar"]) });
+            self.users.insert(
+                id.to_string(),
+                User { name: user_name(v), avatar: file_id(&v["avatar"]), official: v["official"].as_bool().unwrap_or(false) },
+            );
         }
     }
 
@@ -431,6 +440,9 @@ impl Model {
                     }
                     if let Some(b) = v["data"]["is_receiving"].as_bool() {
                         p.receiving = b;
+                    }
+                    if let Some(b) = v["data"]["screensharing"].as_bool() {
+                        p.sharing = b;
                     }
                 }
                 Change::Refresh
@@ -783,6 +795,12 @@ mod tests {
         assert_eq!(m.voice["v1"].len(), 2);
         m.apply(&json!({"type": "UserVoiceStateUpdate", "id": "me", "channel_id": "v1", "data": {"is_publishing": true}}), Some("v1"));
         assert!(m.voice["v1"][1].publishing);
+        // a screen share starts and stops (the LIVE badge)
+        assert!(!m.voice["v1"][1].sharing);
+        m.apply(&json!({"type": "UserVoiceStateUpdate", "id": "me", "channel_id": "v1", "data": {"screensharing": true}}), Some("v1"));
+        assert!(m.voice["v1"][1].sharing && m.voice["v1"][1].publishing);
+        m.apply(&json!({"type": "UserVoiceStateUpdate", "id": "me", "channel_id": "v1", "data": {"screensharing": false}}), Some("v1"));
+        assert!(!m.voice["v1"][1].sharing);
         m.apply(&json!({"type": "VoiceChannelMove", "user": "a", "from": "v1", "to": "v2", "state": {"id": "a", "joined_at": 4}}), Some("v1"));
         assert_eq!(m.voice["v2"].len(), 1);
         let c = m.apply(&json!({"type": "VoiceChannelLeave", "id": "v1", "user": "me"}), Some("v1"));

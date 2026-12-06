@@ -20,6 +20,9 @@ use tokio::task::JoinHandle;
 pub enum CallEvent {
     /// Ids of the people speaking now (from the voice server)
     Speakers(Vec<String>),
+    /// Ids of the people sharing their screen in this call now (the LIVE
+    /// badge; the screens themselves are never downloaded)
+    Sharing(Vec<String>),
     Reconnecting,
     Reconnected,
     Ended(String),
@@ -107,6 +110,18 @@ fn publish_options(q: Quality) -> TrackPublishOptions {
     }
 }
 
+/// Who shares a screen in the room now, sorted (so a change is easy to see)
+fn sharing(room: &Room) -> Vec<String> {
+    let mut ids: Vec<String> = room
+        .remote_participants()
+        .into_values()
+        .filter(|p| p.track_publications().values().any(|t| t.source() == TrackSource::Screenshare))
+        .map(|p| p.identity().as_str().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
 fn subscribe_if_voice(publication: &RemoteTrackPublication) {
     if publication.kind() == TrackKind::Audio && publication.source() == TrackSource::Microphone {
         publication.set_subscribed(true);
@@ -179,7 +194,25 @@ impl Call {
             let (room, mic) = (room.clone(), mic.clone());
             tokio::spawn(async move {
                 let mut readers: HashMap<String, JoinHandle<()>> = HashMap::new();
+                let mut shared_screens = sharing(&room);
+                let _ = events.send(CallEvent::Sharing(shared_screens.clone()));
                 while let Some(event) = room_events.recv().await {
+                    // a screen share started or stopped, someone came or went
+                    if matches!(
+                        event,
+                        RoomEvent::Connected { .. }
+                            | RoomEvent::TrackPublished { .. }
+                            | RoomEvent::TrackUnpublished { .. }
+                            | RoomEvent::ParticipantConnected(_)
+                            | RoomEvent::ParticipantDisconnected(_)
+                            | RoomEvent::Reconnected
+                    ) {
+                        let now = sharing(&room);
+                        if now != shared_screens {
+                            shared_screens = now;
+                            let _ = events.send(CallEvent::Sharing(shared_screens.clone()));
+                        }
+                    }
                     match event {
                         RoomEvent::Connected { participants_with_tracks } => {
                             for (_, pubs) in participants_with_tracks {
