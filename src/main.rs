@@ -27,7 +27,7 @@ use gateway::GatewayEvent;
 use model::{Change, ChannelKind, Model};
 use settings::Settings;
 use slint::{Color, ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,6 +75,8 @@ enum Cmd {
     OpenSettings,
     CloseSettings,
     PickInput(usize),
+    /// The window was resized (logical pixels): kept for the next start
+    WindowSize(f32, f32),
     PickOutput(usize),
     Option(String, bool),
     /// The overlay's corner or size
@@ -237,6 +239,11 @@ struct Controller {
     /// "left" of the old room must not end the new one)
     call_number: u64,
     speakers: HashSet<String>,
+    /// People heard in the call, and whether their voice is playing now:
+    /// the speaking rings, without the voice server's delay
+    voices: HashMap<String, bool>,
+    /// People sharing a screen in our call (from the call itself)
+    sharing: HashSet<String>,
     muted: bool,
     deafened: bool,
     ptt_held: bool,
@@ -293,12 +300,16 @@ thread_local! {
 }
 
 fn set_picture(slot: i32, buf: slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
+    set_image(slot, slint::Image::from_rgba8(buf));
+}
+
+fn set_image(slot: i32, image: slint::Image) {
     PICTURES.with(|list| {
         let slot = slot as usize;
         while list.row_count() <= slot {
             list.push(slint::Image::default());
         }
-        list.set_row_data(slot, slint::Image::from_rgba8(buf));
+        list.set_row_data(slot, image);
     });
 }
 
@@ -330,12 +341,37 @@ impl Controller {
     }
 
     fn user_pic(&self, id: &str) -> i32 {
-        let (Some(cfg), Some(user)) = (&self.config, self.model.users.get(id)) else { return -1 };
+        let Some(user) = self.model.users.get(id) else { return -1 };
+        if user.avatar.is_none() && !user.official {
+            // Zrzur's own face for this account, as in the web and phone
+            // apps (the server's default picture is the old one)
+            return self.default_pic(pictures::default_avatar_index(id));
+        }
+        let Some(cfg) = &self.config else { return -1 };
         let (key, url) = match &user.avatar {
             Some(f) => (format!("avatars/{f}"), format!("{}/avatars/{f}", cfg.files)),
-            None => (format!("default/{id}"), format!("{}/users/{id}/default_avatar", api::API_URL)),
+            // official accounts: the logo, from the server (as the web app)
+            None => (format!("default/{id}"), format!("{}/users/{id}/default_avatar?v=2", api::API_URL)),
         };
         self.picture(key, url, pictures::Shape::Circle)
+    }
+
+    /// The place of the default picture `index` in the window's list (made
+    /// once, shared by everyone who has it)
+    fn default_pic(&self, index: usize) -> i32 {
+        let mut pics = self.pics.lock();
+        let key = format!("zrzur-default/{index}");
+        if let Some(&slot) = pics.get(&key) {
+            return slot;
+        }
+        let slot = pics.len() as i32;
+        pics.insert(key, slot);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(image) = pictures::default_avatar(index) {
+                set_image(slot, image);
+            }
+        });
+        slot
     }
 
     fn server_pic(&self, server: &model::Server) -> i32 {
@@ -347,10 +383,23 @@ impl Controller {
         let m = &self.model;
         let in_call = self.call_channel.is_some();
         let local_speaking = self.call.is_some() && self.shared.speaking.load(Ordering::Relaxed);
+        // others: their voice as it plays here; the voice server's list only
+        // for someone not heard here (speakers down, not subscribed yet)
+        let heard_here = self.device_trouble & audio::SPEAKERS_DOWN == 0;
         let speaking = |id: &str, ch: &str| {
             self.call_channel.as_deref() == Some(ch)
-                && (self.speakers.contains(id) || (id == m.me && local_speaking))
+                && if id == m.me {
+                    local_speaking
+                } else {
+                    match self.voices.get(id) {
+                        Some(on) if heard_here => *on,
+                        _ => self.speakers.contains(id),
+                    }
+                }
         };
+
+        // sharing a screen: as the server says, or as seen in our call (sooner)
+        let live = |p: &model::Participant| p.sharing || (self.call.is_some() && self.sharing.contains(&p.id));
 
         let mut people = Vec::new();
         let (mut call_name, mut call_place) = (String::new(), String::new());
@@ -366,7 +415,7 @@ impl Controller {
             }
             let mut list: Vec<_> = m.voice.get(ch).cloned().unwrap_or_default();
             if self.call.is_some() && !list.iter().any(|p| p.id == m.me) {
-                list.push(model::Participant { id: m.me.clone(), joined_at: i64::MAX, publishing: true, receiving: true });
+                list.push(model::Participant { id: m.me.clone(), joined_at: i64::MAX, publishing: true, receiving: true, sharing: false });
             }
             for p in list {
                 let me = p.id == m.me;
@@ -383,6 +432,7 @@ impl Controller {
                     me,
                     volume: self.settings.volume(&p.id),
                     silenced: !me && self.settings.silenced.contains(&p.id),
+                    live: live(&p),
                 });
             }
         }
@@ -405,6 +455,7 @@ impl Controller {
                     muted: if me && self.call.is_some() { self.muted || self.deafened } else { !p.publishing },
                     deafened: if me && self.call.is_some() { self.deafened } else { !p.receiving },
                     maker: false,
+                    live: live(p),
                     ..Default::default()
                 });
             }
@@ -672,6 +723,8 @@ impl Controller {
         self.call_channel = None;
         self.call_state.clear();
         self.speakers.clear();
+        self.voices.clear();
+        self.sharing.clear();
         self.ptt_held = false;
         self.can_speak = true;
         self.can_hear = true;
@@ -701,14 +754,14 @@ impl Controller {
     }
 
     fn sync_ticker(&mut self) {
-        // a 10 Hz tick only while in a call or in settings (speaking ring,
+        // a 20 Hz tick only while in a call or in settings (speaking rings,
         // mic meter); nothing wakes the app when idle
         let want = self.call.is_some() || self.page == "settings";
         self.tick_on.store(want, Ordering::Relaxed);
         if want && !self.ticking.swap(true, Ordering::Relaxed) {
             let (tx, on, ticking) = (self.tx.clone(), self.tick_on.clone(), self.ticking.clone());
             tokio::spawn(async move {
-                let mut t = tokio::time::interval(Duration::from_millis(100));
+                let mut t = tokio::time::interval(Duration::from_millis(50));
                 loop {
                     t.tick().await;
                     if !on.load(Ordering::Relaxed) || tx.send(Cmd::Tick).is_err() {
@@ -1148,6 +1201,7 @@ impl Controller {
             Cmd::CallEvent(number, _) if number != self.call_number => {}
             Cmd::CallEvent(_, e) => match e {
                 CallEvent::Speakers(ids) => self.speakers = ids.into_iter().collect(),
+                CallEvent::Sharing(ids) => self.sharing = ids.into_iter().collect(),
                 CallEvent::Reconnecting => self.call_state = "Reconnecting…".into(),
                 CallEvent::Reconnected => self.call_state = "Connected".into(),
                 CallEvent::Rights { speak, hear } => {
@@ -1171,6 +1225,8 @@ impl Controller {
                     self.call_channel = None;
                     self.call_state.clear();
                     self.speakers.clear();
+                    self.voices.clear();
+                    self.sharing.clear();
                     // the network dropped (not: another device, removed,
                     // room gone): go back in by ourselves, a few times
                     let final_reason = ["Duplicate", "ParticipantRemoved", "RoomDeleted", "ClientInitiated"]
@@ -1268,6 +1324,18 @@ impl Controller {
                 self.binding.store(false, Ordering::Relaxed);
                 self.sync_ticker();
                 self.sync_mic_test();
+            }
+            Cmd::WindowSize(w, h) => {
+                // a minimised or hidden window reports nothing useful
+                let (lo, hi) = (settings::WINDOW_MIN, settings::WINDOW_MAX);
+                let fits = (lo.0..=hi.0).contains(&w) && (lo.1..=hi.1).contains(&h);
+                let moved = (w - self.settings.window_width).abs() >= 1.0 || (h - self.settings.window_height).abs() >= 1.0;
+                if fits && moved {
+                    self.settings.window_width = w;
+                    self.settings.window_height = h;
+                    // written once the dragging stops (save_settings waits)
+                    self.save_settings();
+                }
             }
             Cmd::PickInput(i) => {
                 self.settings.input = if i == 0 { String::new() } else { self.inputs.get(i - 1).cloned().unwrap_or_default() };
@@ -1396,14 +1464,24 @@ impl Controller {
                 }
                 // redraw only when the local speaking ring changes (or the
                 // settings mic meter is showing)
+                // sound that ran out while playing (a person muting also
+                // ends theirs once): the log tells network or device
+                // trouble apart from the cleaning
+                for (id, times, delay) in self.shared.take_gaps() {
+                    let who = if id.starts_with('\0') { "the sound test" } else { id.as_str() };
+                    log::info!("sound ran out for {who} ({times}x); playout delay now {delay} ms");
+                }
                 let now = self.shared.speaking.load(Ordering::Relaxed);
                 if self.page == "settings" {
                     log::trace!("mic level {:.4} (test open: {})", self.shared.level(), self.mic_test.is_some());
                 }
-                if now == self.last_local_speaking && self.page != "settings" {
+                let voices: HashMap<String, bool> =
+                    if self.call.is_some() { self.shared.call_voices().into_iter().collect() } else { HashMap::new() };
+                if now == self.last_local_speaking && voices == self.voices && self.page != "settings" {
                     return true;
                 }
                 self.last_local_speaking = now;
+                self.voices = voices;
             }
             Cmd::ClearError(id) => {
                 if id == self.error_id && self.page != "login" && self.page != "mfa" {
@@ -1690,17 +1768,78 @@ fn main() -> anyhow::Result<()> {
                 });
             }
         });
+        let w = weak.clone();
         ui.on_drag_window(move || {
             use slint::winit_030::WinitWindowAccessor;
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = w.upgrade() {
                 ui.window().with_winit_window(|w| {
                     let _ = w.drag_window();
                 });
             }
         });
+        // our own edges (no system frame on Windows): the system resizes
+        ui.on_resize_window(move |direction| {
+            use slint::winit_030::winit::window::ResizeDirection as D;
+            use slint::winit_030::WinitWindowAccessor;
+            let direction = match direction {
+                0 => D::East,
+                1 => D::North,
+                2 => D::NorthEast,
+                3 => D::NorthWest,
+                4 => D::South,
+                5 => D::SouthEast,
+                6 => D::SouthWest,
+                _ => D::West,
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    if let Err(e) = w.drag_resize_window(direction) {
+                        log::warn!("resize: {e}");
+                    }
+                });
+            }
+        });
+        let t = tx.clone();
+        ui.on_window_size(move |w, h| drop(t.send(Cmd::WindowSize(w, h))));
+        // Windows does not run our key listener while this window is in
+        // front: choosing a key in the settings, or a shortcut with the
+        // window open, would do nothing. The window passes them on itself.
+        #[cfg(target_os = "windows")]
+        {
+            use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
+            use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            ui.window().on_winit_window_event(|_, event| {
+                match event {
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        if let Some(input) = event.physical_key.to_scancode().and_then(zrzur_hotkey::key_from_scancode) {
+                            zrzur_hotkey::feed(input, event.state == ElementState::Pressed);
+                        }
+                    }
+                    WindowEvent::MouseInput { state, button, .. } => {
+                        // the same numbers as the listener: 2 middle, 3/4 side
+                        let b = match button {
+                            MouseButton::Middle => Some(2),
+                            MouseButton::Back => Some(3),
+                            MouseButton::Forward => Some(4),
+                            _ => None,
+                        };
+                        if let Some(b) = b {
+                            zrzur_hotkey::feed(Input::Mouse(b), *state == ElementState::Pressed);
+                        }
+                    }
+                    _ => {}
+                }
+                EventResult::Propagate
+            });
+        }
     }
 
     let settings = Settings::load();
+    // the size the person left the window at
+    if settings.window_width > 0.0 && settings.window_height > 0.0 {
+        ui.window().set_size(slint::LogicalSize::new(settings.window_width, settings.window_height));
+    }
     // The saved session is read after the window is up:
     // macOS may ask the user's OK first, and the window must not wait on it.
     let start_hidden = settings.start_minimised || std::env::args().any(|a| a == "--hidden");
@@ -1841,6 +1980,8 @@ fn main() -> anyhow::Result<()> {
         leaving_on_purpose: false,
         call_number: 0,
         speakers: HashSet::new(),
+        voices: HashMap::new(),
+        sharing: HashSet::new(),
         muted: false,
         deafened: false,
         ptt_held: false,
@@ -1901,6 +2042,10 @@ fn main() -> anyhow::Result<()> {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
+                // someone sharing a screen: the LIVE badge
+                if let Some(p) = controller.model.voice.get_mut("v1").and_then(|l| l.iter_mut().find(|p| p.id == "u2")) {
+                    p.sharing = true;
+                }
                 controller.settings.push_to_talk = kind == "ptt";
                 controller.settings.ptt_key = "mouse:3".into();
             }

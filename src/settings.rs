@@ -54,7 +54,15 @@ pub struct Settings {
     /// Which sound defaults this file has seen (0: from before 0.1.2)
     #[serde(default)]
     pub sound_defaults: u8,
+    /// The window's size as the person left it, in logical pixels
+    /// (0: never resized, the app's own size)
+    pub window_width: f32,
+    pub window_height: f32,
 }
+
+/// What the window may be: the same limits as app.slint's AppWindow
+pub const WINDOW_MIN: (f32, f32) = (260.0, 380.0);
+pub const WINDOW_MAX: (f32, f32) = (900.0, 1400.0);
 
 /// 1: noise isolation starts at Standard, like the Zrzur app (it was Strong)
 const SOUND_DEFAULTS: u8 = 1;
@@ -81,13 +89,17 @@ impl Default for Settings {
             volumes: HashMap::new(),
             silenced: HashSet::new(),
             collapsed: Vec::new(),
-            overlay: true,
+            // off until the person turns it on, then only who is speaking
+            // (owner, 2026-12-06)
+            overlay: false,
             overlay_always: false,
-            overlay_speaking_only: false,
+            overlay_speaking_only: true,
             overlay_corner: 0,
             overlay_size: 1,
             overlay_opacity: 0.85,
             sound_defaults: SOUND_DEFAULTS,
+            window_width: 0.0,
+            window_height: 0.0,
         }
     }
 }
@@ -120,6 +132,11 @@ impl Settings {
         for v in self.volumes.values_mut() {
             *v = level(*v);
         }
+        // a size from a bigger screen or a hand-edited file: kept within what
+        // the window allows; nonsense means "never resized"
+        let side = |v: f32, (lo, hi): (f32, f32)| if v.is_finite() && v > 0.0 { v.clamp(lo, hi) } else { 0.0 };
+        self.window_width = side(self.window_width, (WINDOW_MIN.0, WINDOW_MAX.0));
+        self.window_height = side(self.window_height, (WINDOW_MIN.1, WINDOW_MAX.1));
     }
 
     /// Once: whoever still has the old default (Strong) gets Standard, the
@@ -210,5 +227,20 @@ mod tests {
         let mut nan = Settings { mic_volume: f32::NAN, overlay_opacity: f32::INFINITY, ..Default::default() };
         nan.sanitize();
         assert_eq!((nan.mic_volume, nan.overlay_opacity), (1.0, 0.85));
+    }
+
+    #[test]
+    fn window_size_stays_within_the_window_limits() {
+        let mut s: Settings = serde_json::from_str(r#"{"window_width": 100.0, "window_height": 5000.0}"#).unwrap();
+        s.sanitize();
+        assert_eq!((s.window_width, s.window_height), (WINDOW_MIN.0, WINDOW_MAX.1));
+        let mut ok: Settings = serde_json::from_str(r#"{"window_width": 320.0, "window_height": 500.0}"#).unwrap();
+        ok.sanitize();
+        assert_eq!((ok.window_width, ok.window_height), (320.0, 500.0));
+        // never resized, or nonsense: the app's own size
+        let mut none = Settings { window_width: f32::NAN, window_height: -3.0, ..Default::default() };
+        none.sanitize();
+        assert_eq!((none.window_width, none.window_height), (0.0, 0.0));
+        assert_eq!((Settings::default().window_width, Settings::default().window_height), (0.0, 0.0));
     }
 }
