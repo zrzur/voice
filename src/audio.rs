@@ -1295,6 +1295,125 @@ mod tests {
         assert!(should_open(true, false, true, true, || true));
     }
 
+    /// Shared set up as the controller does for an isolation level
+    fn level(shared: &Arc<Shared>, isolation: u8) {
+        shared.set_processing(true, (1..=2).contains(&isolation), true);
+        shared.rnnoise.store(isolation >= 2, Ordering::Relaxed);
+        shared.gate.store(isolation >= 2, Ordering::Relaxed);
+        shared.set_ai(isolation >= 3);
+    }
+
+    /// The cost of cleaning one 10 ms frame at each level (WebRTC, RNNoise,
+    /// gate, DeepFilterNet), on speech-like noise. No device needed.
+    /// cargo test --release chain_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn chain_cost() {
+        let frames = 3000; // 30 s
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) as i16 as f32 * 0.2) as i16
+        };
+        for (name, isolation) in [("off", 0u8), ("standard", 1), ("strong", 2), ("ai", 3)] {
+            let shared = Shared::new();
+            level(&shared, isolation);
+            if isolation >= 3 {
+                *shared.deep_model.lock() = Some(Box::new(DfTract::default()));
+            }
+            let mut chain = MicChain::new();
+            let (mut total, mut worst) = (Duration::ZERO, Duration::ZERO);
+            let mut over_budget = 0;
+            for i in 0..frames {
+                // a far-end block each frame, as in a call
+                let mut far = [0i16; FRAME];
+                far.iter_mut().for_each(|s| *s = noise() / 4);
+                let mut frame: Vec<i16> = (0..FRAME).map(|n| if (i / 50) % 2 == 0 { noise() } else { (n as i16) % 7 }).collect();
+                let t = Instant::now();
+                shared.far_end(&mut far);
+                chain.clean(&shared, &mut frame);
+                let took = t.elapsed();
+                total += took;
+                worst = worst.max(took);
+                if took > Duration::from_millis(10) {
+                    over_budget += 1;
+                }
+            }
+            println!(
+                "{name:8}: {:6.0} us per 10 ms frame ({:4.1} % of one core), worst {:6} us, {over_budget} frames over 10 ms",
+                total.as_micros() as f64 / frames as f64,
+                total.as_secs_f64() / (frames as f64 * 0.01) * 100.0,
+                worst.as_micros()
+            );
+        }
+    }
+
+    /// The real engine on this computer's own microphone and speakers:
+    /// frames per second that reach the call at each level, device errors,
+    /// and the process's CPU time. The speakers play silence.
+    /// ZRZUR_REAL_DEVICES=1 [ZRZUR_SOAK_SECS=40] cargo test --release engine_on_real_devices -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn engine_on_real_devices() {
+        if std::env::var("ZRZUR_REAL_DEVICES").is_err() {
+            return;
+        }
+        let secs: u64 = std::env::var("ZRZUR_SOAK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let shared = Shared::new();
+            level(&shared, 0);
+            shared.add_call_peer(1, "someone", 1.0);
+            let (tx, mut rx) = mpsc::channel::<Vec<i16>>(64);
+            let engine = start(shared.clone(), String::new(), String::new(), tx);
+            let quarter = Duration::from_secs((secs / 4).max(2));
+            for (name, isolation) in [("off", 0u8), ("standard", 1), ("strong", 2), ("ai", 3)] {
+                level(&shared, isolation);
+                shared.load_deep();
+                let cpu0 = cpu_time();
+                let t0 = Instant::now();
+                let mut got = 0u64;
+                while t0.elapsed() < quarter {
+                    // someone talking in silence: the mix runs every 10 ms
+                    shared.push_peer("someone", &[0i16; FRAME]);
+                    if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await {
+                        got += 1;
+                    }
+                    while rx.try_recv().is_ok() {
+                        got += 1;
+                    }
+                }
+                let wall = t0.elapsed().as_secs_f64();
+                let cpu = (cpu_time() - cpu0).as_secs_f64();
+                println!(
+                    "{name:8}: {:5.1} frames/s to the call (100 expected), device trouble {}, process CPU {:4.1} % of one core",
+                    got as f64 / wall,
+                    shared.device_trouble(),
+                    cpu / wall * 100.0
+                );
+            }
+            drop(engine);
+        });
+    }
+
+    /// User + kernel CPU time of this process
+    fn cpu_time() -> Duration {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut a, mut b, mut k, mut u) = (zero, zero, zero, zero);
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) * 100;
+            Duration::from_nanos(t(k) + t(u))
+        }
+        #[cfg(not(windows))]
+        {
+            Duration::ZERO
+        }
+    }
+
     #[test]
     fn ai_off_frees_a_model_waiting_for_the_microphone() {
         let shared = Shared::new();
