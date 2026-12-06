@@ -164,7 +164,7 @@ impl ServerRules<'_> {
             .iter()
             .filter_map(|id| Some((self.roles.get(id)?.rank, *overrides(id)?)))
             .collect();
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
         list.into_iter().map(|(_, o)| o).collect()
     }
 
@@ -174,7 +174,7 @@ impl ServerRules<'_> {
             .iter()
             .filter_map(|id| self.roles.get(id).map(|r| (r.rank, r.permissions)))
             .collect();
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
         list.into_iter().map(|(_, o)| o).collect()
     }
 
