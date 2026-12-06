@@ -25,7 +25,8 @@ pub async fn run(ws: String, token: String, out: mpsc::UnboundedSender<GatewayEv
     let mut attempt = 0u32;
     let mut refused = 0u32;
     loop {
-        match once(&url, &token, &out).await {
+        let mut was_ready = false;
+        match once(&url, &token, &out, &mut was_ready).await {
             // one refusal may come from a restarting server; two in a row is real
             Ok(Stop::SignedOut) => {
                 refused += 1;
@@ -40,8 +41,13 @@ pub async fn run(ws: String, token: String, out: mpsc::UnboundedSender<GatewayEv
         if out.send(GatewayEvent::Offline).is_err() {
             return;
         }
+        // a connection that worked starts the waits over: one drop after
+        // hours online is retried in 1 s, not in the longest wait
+        if was_ready {
+            attempt = 0;
+        }
         attempt = attempt.saturating_add(1);
-        let wait = Duration::from_secs(u64::from(attempt.min(5)).pow(2).max(1).min(30));
+        let wait = backoff(attempt);
         tokio::time::sleep(wait).await;
         if out.is_closed() {
             return;
@@ -49,13 +55,28 @@ pub async fn run(ws: String, token: String, out: mpsc::UnboundedSender<GatewayEv
     }
 }
 
+/// The wait before connecting again: 1, 4, 9, 16, then 25 s
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs(u64::from(attempt.min(5)).pow(2).clamp(1, 30))
+}
+
+/// The longest connecting (TCP, TLS, upgrade) may take
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 enum Stop {
     Closed,
     SignedOut,
 }
 
-async fn once(url: &str, token: &str, out: &mpsc::UnboundedSender<GatewayEvent>) -> anyhow::Result<Stop> {
-    let (socket, _) = tokio_tungstenite::connect_async(url).await?;
+async fn once(
+    url: &str,
+    token: &str,
+    out: &mpsc::UnboundedSender<GatewayEvent>,
+    was_ready: &mut bool,
+) -> anyhow::Result<Stop> {
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
+        .await
+        .map_err(|_| anyhow::anyhow!("connecting timed out"))??;
     let (mut tx, mut rx) = socket.split();
     tx.send(Message::text(json!({ "type": "Authenticate", "token": token }).to_string())).await?;
 
@@ -95,6 +116,7 @@ async fn once(url: &str, token: &str, out: &mpsc::UnboundedSender<GatewayEvent>)
                     }
                     Some("Logout") => return Ok(Stop::SignedOut),
                     Some("Ready") => {
+                        *was_ready = true;
                         let _ = out.send(GatewayEvent::Online);
                     }
                     _ => {}
@@ -104,5 +126,17 @@ async fn once(url: &str, token: &str, out: &mpsc::UnboundedSender<GatewayEvent>)
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_grows_then_stays() {
+        let secs: Vec<u64> = (1..=8).map(|a| backoff(a).as_secs()).collect();
+        assert_eq!(secs, [1, 4, 9, 16, 25, 25, 25, 25]);
+        assert_eq!(backoff(0).as_secs(), 1);
     }
 }
