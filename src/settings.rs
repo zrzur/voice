@@ -103,7 +103,23 @@ impl Settings {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         s.upgrade();
+        s.sanitize();
         s
+    }
+
+    /// Values from a file edited by hand (or by an older or newer version)
+    /// brought into their ranges, so nothing downstream sees nonsense.
+    fn sanitize(&mut self) {
+        let level = |v: f32| if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+        self.isolation = self.isolation.min(3);
+        self.overlay_corner = self.overlay_corner.min(3);
+        self.overlay_size = self.overlay_size.min(2);
+        self.overlay_opacity = if self.overlay_opacity.is_finite() { self.overlay_opacity.clamp(0.3, 1.0) } else { 0.85 };
+        self.mic_volume = level(self.mic_volume);
+        self.speaker_volume = level(self.speaker_volume);
+        for v in self.volumes.values_mut() {
+            *v = level(*v);
+        }
     }
 
     /// Once: whoever still has the old default (Strong) gets Standard, the
@@ -178,5 +194,21 @@ mod tests {
         ai.upgrade();
         assert_eq!(ai.isolation, 3);
         assert_eq!(Settings::default().isolation, 1);
+    }
+
+    #[test]
+    fn values_out_of_range_are_brought_back() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"isolation": 9, "overlay_corner": 7, "overlay_size": 5, "overlay_opacity": 4.0,
+                "mic_volume": -1.0, "speaker_volume": 9.0, "volumes": {"a": 3.5, "b": 0.5}}"#,
+        )
+        .unwrap();
+        s.sanitize();
+        assert_eq!((s.isolation, s.overlay_corner, s.overlay_size), (3, 3, 2));
+        assert_eq!((s.overlay_opacity, s.mic_volume, s.speaker_volume), (1.0, 0.0, 2.0));
+        assert_eq!((s.volumes["a"], s.volumes["b"]), (2.0, 0.5));
+        let mut nan = Settings { mic_volume: f32::NAN, overlay_opacity: f32::INFINITY, ..Default::default() };
+        nan.sanitize();
+        assert_eq!((nan.mic_volume, nan.overlay_opacity), (1.0, 0.85));
     }
 }

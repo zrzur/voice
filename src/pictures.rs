@@ -35,10 +35,22 @@ fn coverage(shape: Shape, x: u32, y: u32) -> f32 {
     (0.5 - distance_outside).clamp(0.0, 1.0)
 }
 
+/// The largest picture decoded (wider or taller: shown as the initial).
+/// Avatars and icons are small; this keeps a broken or hostile file from
+/// taking hundreds of MB while it is decoded.
+const MAX_SIDE: u32 = 8192;
+const MAX_DECODE_BYTES: u64 = 128 << 20;
+
 /// Decode any picture the file server sends, crop the middle square,
 /// scale it down and cut its shape.
 pub fn prepare(bytes: &[u8], shape: Shape) -> anyhow::Result<SharedPixelBuffer<Rgba8Pixel>> {
-    let img = image::load_from_memory(bytes)?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let img = reader.decode()?;
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);
     let square = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
@@ -78,5 +90,14 @@ mod tests {
         let px = buf.as_slice();
         assert_eq!(px[0].a, 0); // corner cut away
         assert_eq!(px[(32 * SIDE + 32) as usize].a, 255);
+    }
+
+    #[test]
+    fn refuses_huge_pictures() {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(MAX_SIDE + 1, 1, image::Rgba([0, 0, 0, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!(prepare(&png, Shape::Circle).is_err());
+        assert!(prepare(b"not a picture", Shape::Circle).is_err());
     }
 }
