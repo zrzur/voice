@@ -55,7 +55,15 @@ mod single {
             return true;
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe { SetEvent(handle) };
+            // the person just started this copy, so it may bring a window to
+            // the front; hand that right on, or the first copy only flashes
+            // in the taskbar
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                );
+                SetEvent(handle);
+            }
             return false;
         }
         let _ = EVENT.set(Event(handle));
