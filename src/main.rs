@@ -9,6 +9,10 @@
 mod api;
 mod audio;
 mod autostart;
+mod chat;
+mod chat_page;
+mod dock;
+mod format;
 mod gateway;
 mod memory;
 mod perms;
@@ -23,6 +27,7 @@ mod voice;
 mod zrzur_app;
 
 use api::{Api, LoginResult, ServerConfig, Session};
+use chat_page::ChatCmd;
 use gateway::GatewayEvent;
 use model::{Change, ChannelKind, Model};
 use settings::Settings;
@@ -99,6 +104,16 @@ enum Cmd {
     PttHeld(bool),
     Tick,
     ClearError(u64),
+    /// The chat of the call (see chat_page.rs)
+    Chat(chat_page::ChatCmd),
+    /// The chat key: the window out on the chat, or away again
+    ChatKey,
+    /// The side button's handle was dragged to here along its edge
+    DockPlace(f32),
+    /// The window slid out from the side button
+    DockOut,
+    /// Show only this server in the list (again: all of them)
+    FocusServer(String),
     /// Write the settings file (a moment after the last change)
     SaveSettings,
     Quit,
@@ -133,6 +148,8 @@ struct View {
     mute_label: String,
     deafen_label: String,
     overlay_label: String,
+    chat_label: String,
+    dock: dock::DockState,
     binding_for: String,
     ptt_held: bool,
     can_speak: bool,
@@ -147,6 +164,7 @@ struct View {
     mic_level: f32,
     hearing_myself: bool,
     voice_passing: bool,
+    chat: chat_page::ChatView,
 }
 
 /// Tries to go back into a call after the connection dropped
@@ -168,6 +186,7 @@ struct Keys {
     mute: Option<Input>,
     deafen: Option<Input>,
     overlay: Option<Input>,
+    chat: Option<Input>,
 }
 
 impl Keys {
@@ -177,11 +196,12 @@ impl Keys {
             mute: Input::from_code(&s.mute_key),
             deafen: Input::from_code(&s.deafen_key),
             overlay: Input::from_code(&s.overlay_key),
+            chat: Input::from_code(&s.chat_key),
         }
     }
 
     fn any_shortcut(&self) -> bool {
-        self.mute.is_some() || self.deafen.is_some() || self.overlay.is_some()
+        self.mute.is_some() || self.deafen.is_some() || self.overlay.is_some() || self.chat.is_some()
     }
 }
 
@@ -281,6 +301,13 @@ struct Controller {
     save_pending: bool,
     /// The device problems already told (audio::MIC_DOWN, SPEAKERS_DOWN)
     device_trouble: u8,
+    /// The chat of the call (see chat.rs) and its page (chat_page.rs)
+    chat: Option<chat::Chat>,
+    chat_page: chat_page::State,
+    /// Keys of the message pictures asked for (let go with the page)
+    chat_media: parking_lot::Mutex<HashSet<String>>,
+    /// Sample data, no account (ZRZUR_DEMO): no requests to the server
+    demo: bool,
 }
 
 /// A call ends: its sound stops at once, the room is closed in the
@@ -410,7 +437,7 @@ impl Controller {
                     ChannelKind::Voice { .. } => m.server_of(ch).map(|s| s.name.clone()).unwrap_or_default(),
                     ChannelKind::DirectMessage { .. } => "Direct call".into(),
                     ChannelKind::Group { .. } => "Group call".into(),
-                    ChannelKind::Other => String::new(),
+                    ChannelKind::Text { .. } | ChannelKind::Other => String::new(),
                 };
             }
             let mut list: Vec<_> = m.voice.get(ch).cloned().unwrap_or_default();
@@ -499,7 +526,12 @@ impl Controller {
             }
         }
         let mut first_server = true;
+        // one server only, when chosen (and still one of yours)
+        let only = Some(self.settings.only_server.as_str()).filter(|o| !o.is_empty() && m.servers.iter().any(|s| s.id == *o));
         for s in &m.servers {
+            if only.is_some_and(|o| o != s.id) {
+                continue;
+            }
             let voice: Vec<_> = s
                 .channels
                 .iter()
@@ -510,7 +542,8 @@ impl Controller {
                 continue;
             }
             if first_server {
-                rows.push(Row { kind: 3, name: "SERVERS".into(), pic: -1, ..Default::default() });
+                let name = if only.is_some() { "ONLY THIS SERVER" } else { "SERVERS" };
+                rows.push(Row { kind: 3, name: name.into(), pic: -1, focus: only.is_some(), ..Default::default() });
                 first_server = false;
             }
             let collapsed = self.settings.collapsed.contains(&s.id);
@@ -523,6 +556,7 @@ impl Controller {
                 pic: self.server_pic(s),
                 count: voice.iter().map(|c| count(&c.id)).sum(),
                 collapsed,
+                focus: only.is_some(),
                 ..Default::default()
             });
             if collapsed {
@@ -591,6 +625,15 @@ impl Controller {
             mute_label: label(keys.mute),
             deafen_label: label(keys.deafen),
             overlay_label: label(keys.overlay),
+            chat_label: label(keys.chat),
+            dock: dock::DockState {
+                on: self.settings.dock,
+                side: self.settings.dock_side,
+                place: self.settings.dock_place,
+                unread: self.chat.as_ref().map(|c| c.unread.min(999) as i32).unwrap_or(0),
+                in_call: in_call,
+                talking: self.call.is_some() && self.voices.values().any(|on| *on),
+            },
             binding_for: self.binding_for.clone(),
             ptt_held: self.ptt_held,
             can_speak: self.can_speak,
@@ -607,6 +650,7 @@ impl Controller {
             hearing_myself: self.hearing_myself,
             // what goes out has a voice in it (after isolation and the gate)
             voice_passing: self.shared.speaking.load(Ordering::Relaxed),
+            chat: self.chat_view(),
         }
     }
 
@@ -894,7 +938,16 @@ impl Controller {
     }
 
     fn fetch_unknown_users(&mut self) {
-        for id in self.model.unknown_users() {
+        let ids = self.model.unknown_users();
+        self.fetch_users(ids);
+        self.fetch_chat_authors();
+    }
+
+    fn fetch_users(&mut self, ids: Vec<String>) {
+        if self.demo {
+            return;
+        }
+        for id in ids {
             if !self.fetching.insert(id.clone()) {
                 continue;
             }
@@ -943,6 +996,9 @@ impl Controller {
                 }
                 if keys.overlay == some {
                     let _ = tx.send(Cmd::ToggleOverlay);
+                }
+                if keys.chat == some {
+                    let _ = tx.send(Cmd::ChatKey);
                 }
             }
         });
@@ -1101,7 +1157,13 @@ impl Controller {
             Cmd::SignOut => self.sign_out(true).await,
             Cmd::Config(c) => self.config = Some(c),
             Cmd::VoiceLevels(l) => self.voice_levels = l,
-            Cmd::Gateway(GatewayEvent::Online) => self.online = true,
+            Cmd::Gateway(GatewayEvent::Online) => {
+                self.online = true;
+                // messages may have come while the connection was down
+                if self.chat.as_ref().is_some_and(|c| c.load != chat::Load::Loading) {
+                    self.fetch_chat();
+                }
+            }
             Cmd::Gateway(GatewayEvent::Offline) => self.online = false,
             Cmd::Gateway(GatewayEvent::SignedOut) => {
                 self.sign_out(false).await;
@@ -1112,8 +1174,10 @@ impl Controller {
                     self.trim_soon();
                 }
                 let change = self.model.apply(&v, self.call_channel.as_deref());
+                let chat_changed = self.apply_chat_event(&v);
                 match change {
-                    Change::None => return true,
+                    Change::None if !chat_changed => return true,
+                    Change::None => {}
                     Change::Moved { node, to, token } => {
                         if self.call.is_some() {
                             if let Some(url) = self.node_url(&node) {
@@ -1363,6 +1427,7 @@ impl Controller {
                     "overlay" => self.settings.overlay = on,
                     "overlay-always" => self.settings.overlay_always = on,
                     "overlay-speaking-only" => self.settings.overlay_speaking_only = on,
+                    "dock" => self.settings.dock = on,
                     "ptt" => {
                         self.settings.push_to_talk = on;
                         self.ptt_held = false;
@@ -1411,7 +1476,7 @@ impl Controller {
                     // one key, one action: taken from any other action
                     let code = slot.clone();
                     if !code.is_empty() {
-                        for other in ["ptt", "mute", "deafen", "overlay"] {
+                        for other in ["ptt", "mute", "deafen", "overlay", "chat"] {
                             if other != action {
                                 if let Some(o) = self.settings.key_for(other) {
                                     if *o == code {
@@ -1435,6 +1500,7 @@ impl Controller {
                 match what.as_str() {
                     "corner" => self.settings.overlay_corner = i,
                     "size" => self.settings.overlay_size = i.min(2),
+                    "dock-side" => self.settings.dock_side = i.min(2),
                     _ => {}
                 }
                 self.save_settings();
@@ -1477,11 +1543,51 @@ impl Controller {
                 }
                 let voices: HashMap<String, bool> =
                     if self.call.is_some() { self.shared.call_voices().into_iter().collect() } else { HashMap::new() };
-                if now == self.last_local_speaking && voices == self.voices && self.page != "settings" {
+                let ages_old = self.chat_minute_passed();
+                if now == self.last_local_speaking && voices == self.voices && self.page != "settings" && !ages_old {
                     return true;
                 }
                 self.last_local_speaking = now;
                 self.voices = voices;
+            }
+            Cmd::Chat(c) => {
+                if !self.handle_chat(c) {
+                    return true;
+                }
+            }
+            Cmd::ChatKey => {
+                let docked = self.settings.dock;
+                let ui = self.ui.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    use slint::winit_030::WinitWindowAccessor;
+                    if docked {
+                        dock::with(|d| if d.is_out() { d.tuck() } else { d.slide_out() });
+                    } else if let Some(ui) = ui.upgrade() {
+                        let focused = ui.window().is_visible()
+                            && ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false);
+                        if focused {
+                            let _ = ui.hide();
+                        } else {
+                            let _ = ui.show();
+                            ui.set_chat_focus_tick(ui.get_chat_focus_tick() + 1);
+                            dock::take_focus(&ui);
+                        }
+                    }
+                });
+                if !docked {
+                    self.handle_chat(ChatCmd::Enter);
+                }
+            }
+            Cmd::DockOut => {
+                self.handle_chat(ChatCmd::Enter);
+            }
+            Cmd::DockPlace(place) => {
+                self.settings.dock_place = place.clamp(0.0, 1.0);
+                self.save_settings();
+            }
+            Cmd::FocusServer(id) => {
+                self.settings.only_server = if self.settings.only_server == id { String::new() } else { id };
+                self.save_settings();
             }
             Cmd::ClearError(id) => {
                 if id == self.error_id && self.page != "login" && self.page != "mfa" {
@@ -1510,6 +1616,7 @@ impl Controller {
                 return false;
             }
         }
+        self.sync_chat();
         self.render();
         true
     }
@@ -1612,6 +1719,10 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_mute_label(v.mute_label.into());
     ui.set_deafen_label(v.deafen_label.into());
     ui.set_overlay_label(v.overlay_label.into());
+    ui.set_chat_label(v.chat_label.into());
+    ui.set_dock_on(v.dock.on);
+    ui.set_dock_side(v.dock.side as i32);
+    dock::with(|d| d.update(v.dock));
     ui.set_binding_for(v.binding_for.into());
     ui.set_ptt_held(v.ptt_held);
     ui.set_can_speak(v.can_speak);
@@ -1644,6 +1755,7 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_speaker_volume(v.settings.speaker_volume);
     ui.set_binding(v.binding);
     ui.set_ptt_allowed(v.ptt_allowed);
+    chat_page::apply(ui, v.chat);
     TRAY.with(|t| {
         if let Some(t) = t.borrow().as_ref() {
             t.update(v.in_call, v.muted || v.deafened, v.deafened);
@@ -1674,7 +1786,7 @@ fn main() -> anyhow::Result<()> {
         .with_winit_window_attributes_hook(|attrs| {
             use slint::winit_030::winit::window::Theme;
             // dark window frame everywhere, like the rest of the app
-            let attrs = overlay::attributes(attrs.with_theme(Some(Theme::Dark)));
+            let attrs = dock::attributes(overlay::attributes(attrs.with_theme(Some(Theme::Dark))));
             // macOS: no light title bar; the window's buttons sit on our own
             // dark top strip, next to the logo
             #[cfg(target_os = "macos")]
@@ -1692,7 +1804,7 @@ fn main() -> anyhow::Result<()> {
             // (not the overlay: it gets no frame, corners or shadow at all,
             // or Windows draws a glass box around it)
             #[cfg(target_os = "windows")]
-            let attrs = if overlay::making() {
+            let attrs = if overlay::making() || dock::making() {
                 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
                 attrs
                     .with_decorations(false)
@@ -1734,10 +1846,20 @@ fn main() -> anyhow::Result<()> {
     ui.set_rows(ModelRc::new(VecModel::<Row>::default()));
     ui.set_inputs(ModelRc::new(VecModel::<SharedString>::default()));
     ui.set_outputs(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.set_chat_lines(ModelRc::new(VecModel::<ChatLine>::default()));
+    ui.set_chat_quick(ModelRc::new(VecModel::<ChatReact>::default()));
+    chat_page::SCALE.store(ui.window().scale_factor().to_bits(), Ordering::Relaxed);
     PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
     // the overlay over games (hidden until a call and a full-screen game)
     let over = PICTURES.with(|list| overlay::Overlay::new(ModelRc::from(list.clone())));
     overlay::OVERLAY.with(|o| *o.borrow_mut() = over);
+    // the side button (made now, shown only when turned on)
+    {
+        let (t, out) = (tx.clone(), tx.clone());
+        let side = dock::Dock::new(&ui, move |place| drop(t.send(Cmd::DockPlace(place))), move || drop(out.send(Cmd::DockOut)));
+        dock::DOCK.with(|d| *d.borrow_mut() = side);
+    }
+    ui.on_tuck(|| dock::with(|d| d.tuck()));
     ui.set_mac(cfg!(target_os = "macos") && !windows_look());
     ui.set_frameless(cfg!(target_os = "windows"));
     {
@@ -1751,6 +1873,11 @@ fn main() -> anyhow::Result<()> {
         let w = weak.clone();
         let quit = tx.clone();
         ui.on_close_window(move || {
+            // the side button is on: into the screen's edge
+            if dock::enabled() {
+                dock::with(|d| d.tuck());
+                return;
+            }
             // to the tray, as closing does everywhere, and free what
             // drawing the window used
             if TRAY.with(|t| t.borrow().is_none()) {
@@ -1856,6 +1983,8 @@ fn main() -> anyhow::Result<()> {
         let t = tx.clone();
         ui.on_toggle_server(move |id| drop(t.send(Cmd::ToggleServer(id.into()))));
         let t = tx.clone();
+        ui.on_focus_server(move |id| drop(t.send(Cmd::FocusServer(id.into()))));
+        let t = tx.clone();
         ui.on_leave(move || drop(t.send(Cmd::Leave)));
         let t = tx.clone();
         ui.on_toggle_mute(move || drop(t.send(Cmd::ToggleMute)));
@@ -1897,6 +2026,37 @@ fn main() -> anyhow::Result<()> {
     {
         let t = tx.clone();
         ui.on_open_link(move |p| drop(t.send(Cmd::OpenLink(p.into()))));
+        let t = tx.clone();
+        ui.on_chat_send(move |text| {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return false;
+            }
+            // too long: the controller says so, the text stays to shorten
+            let fits = text.chars().count() <= chat::MAX_LEN;
+            let _ = t.send(Cmd::Chat(ChatCmd::Send(text)));
+            fits
+        });
+        let t = tx.clone();
+        ui.on_chat_retry(move |id| drop(t.send(Cmd::Chat(ChatCmd::Retry(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_discard(move |id| drop(t.send(Cmd::Chat(ChatCmd::Discard(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_enter(move || drop(t.send(Cmd::Chat(ChatCmd::Enter))));
+        let t = tx.clone();
+        ui.on_chat_back(move || drop(t.send(Cmd::Chat(ChatCmd::Back))));
+        let t = tx.clone();
+        ui.on_chat_open_in_zrzur(move || drop(t.send(Cmd::Chat(ChatCmd::OpenInZrzur))));
+        let t = tx.clone();
+        ui.on_chat_link(move |id, url| drop(t.send(Cmd::Chat(ChatCmd::Link(id.into(), url.into())))));
+        let t = tx.clone();
+        ui.on_chat_reply(move |id| drop(t.send(Cmd::Chat(ChatCmd::Reply(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_reply_cancel(move || drop(t.send(Cmd::Chat(ChatCmd::ReplyCancel))));
+        let t = tx.clone();
+        ui.on_chat_react(move |id, emoji| drop(t.send(Cmd::Chat(ChatCmd::React(id.into(), emoji.into())))));
+        let t = tx.clone();
+        ui.on_chat_open_file(move |url| drop(t.send(Cmd::Chat(ChatCmd::OpenFile(url.into())))));
         let t = tx.clone();
         ui.on_level(move |n, v| drop(t.send(Cmd::Level(n.into(), v))));
         let t = tx.clone();
@@ -2008,6 +2168,10 @@ fn main() -> anyhow::Result<()> {
         handoff_tried: false,
         save_pending: false,
         device_trouble: 0,
+        chat: None,
+        chat_page: Default::default(),
+        chat_media: Default::default(),
+        demo: false,
     };
 
     runtime.spawn(async move {
@@ -2018,6 +2182,7 @@ fn main() -> anyhow::Result<()> {
             // sample data for looking at the design without an account
             controller.model = model::demo();
             controller.online = true;
+            controller.demo = true;
             controller.page = match kind.as_str() {
                 "login" | "handoff" => "login",
                 "mfa" => "mfa",
@@ -2038,7 +2203,7 @@ fn main() -> anyhow::Result<()> {
                 controller.settings.overlay = true;
                 controller.settings.overlay_always = true;
             }
-            if kind == "call" || kind == "ptt" || kind == "overlay" {
+            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
@@ -2048,6 +2213,10 @@ fn main() -> anyhow::Result<()> {
                 }
                 controller.settings.push_to_talk = kind == "ptt";
                 controller.settings.ptt_key = "mouse:3".into();
+                controller.sync_chat();
+                if kind == "chat" {
+                    controller.handle_chat(ChatCmd::Enter);
+                }
             }
         } else { match saved {
             Some(s) => controller.start_session(s),
@@ -2088,6 +2257,11 @@ fn main() -> anyhow::Result<()> {
         // what drawing it used while you play
         let t = tx.clone();
         ui.window().on_close_requested(move || {
+            // the side button is on: into the screen's edge
+            if dock::enabled() {
+                dock::with(|d| d.tuck());
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             // no tray to come back from (Linux for now): closing quits,
             // leaving the call properly first
             if TRAY.with(|t| t.borrow().is_none()) {
@@ -2116,16 +2290,21 @@ fn open_link(path: &str) {
     if !path.starts_with('/') || path.contains("..") {
         return;
     }
-    let url = format!("https://app.zrzur.com{path}");
+    open_url(&format!("https://app.zrzur.com{path}"));
+}
+
+/// Open an address in the browser. Callers check it is a web address
+/// (`open_link`, `chat_page::open_web`).
+fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(&url).spawn();
+    let r = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
     let r = {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).creation_flags(0x0800_0000).spawn()
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).spawn()
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let r = std::process::Command::new("xdg-open").arg(&url).spawn();
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
     if let Err(e) = r {
         log::warn!("open {url}: {e}");
     }

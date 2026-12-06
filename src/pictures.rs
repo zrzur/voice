@@ -110,9 +110,95 @@ pub fn prepare(bytes: &[u8], shape: Shape) -> anyhow::Result<SharedPixelBuffer<R
     Ok(buf)
 }
 
+/// The box a picture in a message is shown in, in logical pixels, as the
+/// web app (`fitMessageMedia`): at most `max` on each side, small ones made
+/// at least 160 wide or 120 tall, the shape kept; unknown size: 160×120
+pub fn fit_media(width: u32, height: u32, max: f32) -> (f32, f32) {
+    if width == 0 || height == 0 {
+        return (160f32.min(max), 120f32.min(max * 0.75));
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale = (160.0 / w).max(120.0 / h).max(1.0).min(max / w).min(max / h);
+    ((w * scale).round(), (h * scale).round())
+}
+
+fn decode(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
+/// A picture from a message: filling `width`×`height` pixels (already
+/// multiplied by the screen's scale; the middle is kept when the shape
+/// differs, never stretched), corners rounded by `radius`
+pub fn prepare_media(bytes: &[u8], width: u32, height: u32, radius: f32) -> anyhow::Result<SharedPixelBuffer<Rgba8Pixel>> {
+    let img = decode(bytes)?;
+    let (width, height) = (width.clamp(1, 2048), height.clamp(1, 2048));
+    // the part of the picture with the box's shape
+    let (iw, ih) = (img.width().max(1), img.height().max(1));
+    let (cw, ch) = if iw as u64 * height as u64 > ih as u64 * width as u64 {
+        (((ih as u64 * width as u64) / height as u64).max(1) as u32, ih)
+    } else {
+        (iw, ((iw as u64 * height as u64) / width as u64).max(1) as u32)
+    };
+    let img = img.crop_imm((iw - cw) / 2, (ih - ch) / 2, cw, ch);
+    let small = img.resize_exact(width, height, FilterType::Triangle).to_rgba8();
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    let (w, h) = (width as f32, height as f32);
+    let r = radius.min(w / 2.0).min(h / 2.0);
+    for (out, (x, y, px)) in buf.make_mut_slice().iter_mut().zip(small.enumerate_pixels()) {
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let cx = fx.clamp(r, w - r);
+        let cy = fy.clamp(r, h - r);
+        let outside = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - r;
+        let [red, green, blue, a] = px.0;
+        let a = (a as f32 * (0.5 - outside).clamp(0.0, 1.0)).round() as u8;
+        *out = Rgba8Pixel { r: red, g: green, b: blue, a };
+    }
+    Ok(buf)
+}
+
+/// A server emoji: at most `side` pixels each way, its shape kept
+pub fn prepare_fit(bytes: &[u8], side: u32) -> anyhow::Result<SharedPixelBuffer<Rgba8Pixel>> {
+    let small = decode(bytes)?.resize(side, side, FilterType::CatmullRom).to_rgba8();
+    Ok(SharedPixelBuffer::clone_from_slice(small.as_raw(), small.width(), small.height()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_pictures_fit_like_the_web_app() {
+        // big ones fit in 420 × 420, keeping their shape
+        assert_eq!(fit_media(1600, 900, 420.0), (420.0, 236.0));
+        assert_eq!(fit_media(600, 2400, 420.0), (105.0, 420.0));
+        // small ones grow to 160 wide or 120 tall
+        assert_eq!(fit_media(40, 40, 420.0), (160.0, 160.0));
+        // a narrow window: smaller box
+        assert_eq!(fit_media(1600, 900, 240.0), (240.0, 135.0));
+        assert_eq!(fit_media(0, 0, 420.0), (160.0, 120.0));
+    }
+
+    #[test]
+    fn message_pictures_are_cut_not_stretched() {
+        // left half red, right half blue: a square box keeps the middle
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_fn(200, 100, |x, _| {
+            if x < 100 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
+        });
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let buf = prepare_media(&png, 40, 40, 0.0).unwrap();
+        assert_eq!((buf.width(), buf.height()), (40, 40));
+        let px = buf.as_slice();
+        assert_eq!((px[20 * 40 + 5].r, px[20 * 40 + 35].b), (255, 255));
+        let emoji = prepare_fit(&png, 48).unwrap();
+        assert_eq!((emoji.width(), emoji.height()), (48, 24));
+    }
 
     /// The same face as the web and phone apps give this account (the
     /// phone app's test, avatarFallbacks.test.ts, checks the same pair)

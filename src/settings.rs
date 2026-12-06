@@ -58,6 +58,17 @@ pub struct Settings {
     /// (0: never resized, the app's own size)
     pub window_width: f32,
     pub window_height: f32,
+    /// The side button: closing the window tucks it into a screen edge,
+    /// leaving a small handle there (over games too) that slides it out
+    pub dock: bool,
+    /// 0 right, 1 left, 2 top
+    pub dock_side: u8,
+    /// Where the handle sits along its edge, 0.0..=1.0
+    pub dock_place: f32,
+    /// The key that slides the window out on the chat (and back)
+    pub chat_key: String,
+    /// Show only this server in the list (empty: all of them)
+    pub only_server: String,
 }
 
 /// What the window may be: the same limits as app.slint's AppWindow
@@ -100,6 +111,11 @@ impl Default for Settings {
             sound_defaults: SOUND_DEFAULTS,
             window_width: 0.0,
             window_height: 0.0,
+            dock: false,
+            dock_side: 0,
+            dock_place: 0.35,
+            chat_key: String::new(),
+            only_server: String::new(),
         }
     }
 }
@@ -126,6 +142,8 @@ impl Settings {
         self.isolation = self.isolation.min(3);
         self.overlay_corner = self.overlay_corner.min(3);
         self.overlay_size = self.overlay_size.min(2);
+        self.dock_side = self.dock_side.min(2);
+        self.dock_place = if self.dock_place.is_finite() { self.dock_place.clamp(0.0, 1.0) } else { 0.35 };
         self.overlay_opacity = if self.overlay_opacity.is_finite() { self.overlay_opacity.clamp(0.3, 1.0) } else { 0.85 };
         self.mic_volume = level(self.mic_volume);
         self.speaker_volume = level(self.speaker_volume);
@@ -168,6 +186,7 @@ impl Settings {
             "mute" => &mut self.mute_key,
             "deafen" => &mut self.deafen_key,
             "overlay" => &mut self.overlay_key,
+            "chat" => &mut self.chat_key,
             _ => return None,
         })
     }
@@ -211,6 +230,18 @@ mod tests {
         ai.upgrade();
         assert_eq!(ai.isolation, 3);
         assert_eq!(Settings::default().isolation, 1);
+    }
+
+    #[test]
+    fn the_side_button_starts_off_and_stays_in_range() {
+        let s = Settings::default();
+        assert!(!s.dock && s.only_server.is_empty() && s.chat_key.is_empty());
+        let mut odd: Settings = serde_json::from_str(r#"{"dock": true, "dock_side": 9, "dock_place": 4.0}"#).unwrap();
+        odd.sanitize();
+        assert_eq!((odd.dock_side, odd.dock_place), (2, 1.0));
+        let mut chat = Settings::default();
+        *chat.key_for("chat").unwrap() = "key:13".into();
+        assert_eq!(chat.chat_key, "key:13");
     }
 
     #[test]
