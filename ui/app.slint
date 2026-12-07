@@ -2357,8 +2357,8 @@ component ShareCard inherits Rectangle {
     in property <bool> app;
     callback pick();
     callback go();
-    height: 54px;
-    border-radius: 10px;
+    height: 44px;
+    border-radius: 8px;
     background: picked ? Theme.tonal : ta.has-hover ? Theme.hover : transparent;
     animate background { duration: 120ms; }
     accessible-role: radio-button;
@@ -2371,12 +2371,12 @@ component ShareCard inherits Rectangle {
         double-clicked => { root.go(); }
     }
     HorizontalLayout {
-        padding: 6px;
+        padding: 5px;
         padding-right: 10px;
-        spacing: 10px;
+        spacing: 9px;
         Rectangle {
-            width: 74px;
-            border-radius: 6px;
+            width: 60px;
+            border-radius: 5px;
             background: #000000;
             clip: true;
             Image {
@@ -2386,37 +2386,40 @@ component ShareCard inherits Rectangle {
                 image-fit: root.app ? contain : cover;
             }
             if root.item.picture.width == 0: Icon {
-                width: 18px;
-                height: 18px;
+                width: 16px;
+                height: 16px;
                 commands: Icons.screen;
                 tint: Theme.muted;
             }
         }
         VerticalLayout {
             alignment: center;
-            spacing: 2px;
+            spacing: 1px;
             horizontal-stretch: 1;
             Text {
                 text: root.item.name;
                 color: root.picked ? Theme.ink : Theme.sec;
-                font-size: 12.5px;
+                font-size: 12px;
                 font-weight: 600;
                 overflow: elide;
             }
             Text {
                 text: root.item.size;
                 color: Theme.muted;
-                font-size: 11px;
+                font-size: 10.5px;
                 overflow: elide;
             }
         }
+        // the picked one: a check
         Rectangle {
-            y: (parent.height - self.height) / 2;
             width: 16px;
-            height: 16px;
-            border-radius: 8px;
-            border-width: root.picked ? 5px : 1.5px;
-            border-color: root.picked ? Theme.ink : Theme.field-hover;
+            if root.picked: Icon {
+                width: 16px;
+                height: 16px;
+                commands: Icons.check;
+                stroke-width: 2.2px;
+                tint: Theme.accent-text;
+            }
         }
     }
 }
@@ -2428,7 +2431,7 @@ component SharePill inherits Rectangle {
     in property <string> detail;
     in property <bool> active;
     callback clicked();
-    border-radius: 8px;
+    border-radius: 6px;
     background: active ? Theme.tonal-hover : ta.has-hover ? Theme.hover : transparent;
     animate background { duration: 120ms; }
     accessible-role: tab;
@@ -2438,19 +2441,19 @@ component SharePill inherits Rectangle {
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     VerticalLayout {
         alignment: center;
-        spacing: 1px;
+        spacing: 0px;
         Text {
             text: root.text;
             color: root.active ? Theme.ink : Theme.sec;
-            font-size: 12.5px;
+            font-size: 11.5px;
             font-weight: root.active ? 600 : 500;
             horizontal-alignment: center;
             overflow: elide;
         }
         if root.detail != "": Text {
             text: root.detail;
-            color: Theme.muted;
-            font-size: 10.5px;
+            color: root.active ? Theme.sec : Theme.muted;
+            font-size: 9.5px;
             horizontal-alignment: center;
             overflow: elide;
         }
@@ -2459,13 +2462,13 @@ component SharePill inherits Rectangle {
 
 // A row of pills in one dark track
 component PillTrack inherits Rectangle {
-    border-radius: 10px;
+    border-radius: 8px;
     background: Theme.input;
     border-width: 1px;
     border-color: Theme.field-border;
     HorizontalLayout {
-        padding: 3px;
-        spacing: 3px;
+        padding: 2px;
+        spacing: 2px;
         @children
     }
 }
@@ -4576,7 +4579,7 @@ export component AppWindow inherits Window {
             width: parent.width - 24px;
             height: sv.preferred-height;
             y: (parent.height - self.height) / 2;
-            border-radius: 14px;
+            border-radius: 12px;
             background: Theme.card;
             border-width: 1px;
             border-color: Theme.card-border;
@@ -4588,40 +4591,40 @@ export component AppWindow inherits Window {
             accessible-label: "Share your screen";
             TouchArea { }
             sv := VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
+                padding: 10px;
+                spacing: 8px;
                 HorizontalLayout {
                     Text {
                         text: "Share";
                         color: Theme.ink;
-                        font-size: 15px;
+                        font-size: 13.5px;
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
                     IconButton {
-                        size: 26px;
-                        glyph: 15px;
+                        size: 24px;
+                        glyph: 14px;
                         icon: Icons.close;
                         tip: "Close";
                         clicked => { share-cancel(); }
                     }
                 }
                 PillTrack {
-                    height: 34px;
+                    height: 28px;
                     SharePill { horizontal-stretch: 1; text: "Screen"; active: share-tab == 0; clicked => { share-tab = 0; } }
                     SharePill { horizontal-stretch: 1; text: "App"; active: share-tab == 1; clicked => { share-tab = 1; } }
                 }
                 // the list: as tall as it needs, at most what the window has
                 // room for; more apps scroll by wheel or drag, without a bar
                 Flickable {
-                    height: min(list.preferred-height, max(54px, root.height - 260px));
+                    height: min(list.preferred-height, max(44px, root.height - 220px));
                     viewport-height: list.preferred-height;
                     list := VerticalLayout {
                         width: parent.width;
-                        spacing: 4px;
+                        spacing: 2px;
                         if share-tab == 0: VerticalLayout {
-                            spacing: 4px;
+                            spacing: 2px;
                             for sc[i] in share-screens: ShareCard {
                                 item: sc;
                                 picked: i == share-screen-picked;
@@ -4630,7 +4633,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         if share-tab == 1: VerticalLayout {
-                            spacing: 4px;
+                            spacing: 2px;
                             for sc[i] in share-apps: ShareCard {
                                 item: sc;
                                 app: true;
@@ -4639,7 +4642,7 @@ export component AppWindow inherits Window {
                                 go => { share-app-picked = i; share-go(1, i, share-option-picked); }
                             }
                             if share-apps.length == 0: Text {
-                                height: 54px;
+                                height: 44px;
                                 text: "No open apps.";
                                 color: Theme.muted;
                                 font-size: 12px;
@@ -4650,7 +4653,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 PillTrack {
-                    height: 42px;
+                    height: 34px;
                     for q[i] in share-qualities: SharePill {
                         horizontal-stretch: 1;
                         text: q.name;
@@ -4663,18 +4666,19 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     Rectangle {
                         horizontal-stretch: 1;
-                        height: 38px;
-                        border-radius: 10px;
+                        height: 32px;
+                        border-radius: 8px;
                         background: scta.pressed ? Theme.tonal-pressed : scta.has-hover ? Theme.tonal-hover : Theme.tonal;
                         accessible-role: button;
                         accessible-label: "Cancel";
                         accessible-action-default => { share-cancel(); }
                         scta := TouchArea { mouse-cursor: pointer; clicked => { share-cancel(); } }
-                        Text { text: "Cancel"; color: Theme.ink; font-size: 13px; font-weight: 600; }
+                        Text { text: "Cancel"; color: Theme.ink; font-size: 12.5px; font-weight: 600; }
                     }
                     PrimaryButton {
                         horizontal-stretch: 1;
-                        height: 38px;
+                        height: 32px;
+                        border-radius: 8px;
                         text: "Share";
                         enabled: share-tab == 1 ? share-apps.length > 0 : share-screens.length > 0;
                         clicked => { share-go(share-tab, share-tab == 1 ? share-app-picked : share-screen-picked, share-option-picked); }
