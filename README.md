@@ -102,7 +102,11 @@ one click takes you back to the people.
 </p>
 
 Everyone shares at 720p and 30 fps for free, and with Zrzur Plus at Full HD
-and 60 fps. Pick Best, Smooth or Light in the settings. The graphics card
+and 60 fps. The share button asks what to share: a whole screen, or just one
+app (only its window: your other windows, chats and notifications stay
+private), each with a picture of what is on it, and how good: Best, Smooth or Light, each showing what it really is
+on your account ("Best · 1080p 60"). The share key shares the screen or app you
+picked last without asking, so a game stays in front. The graphics card
 encodes, and the stream keeps its size and frame rate even when the screen
 stands still.
 
@@ -127,7 +131,9 @@ who is talking in a corner of your game, and a tray icon.
 
 ### Clear voice
 
-Noise isolation at Off, Standard, Strong or AI (DeepFilterNet 3): keys, mouse
+The same sound as the Zrzur app's calls: the same RNNoise model, the same
+input gate between words and the same limiter, in the same order. Noise
+isolation at Off, Standard, Strong or AI (DeepFilterNet 3): keys, mouse
 clicks, fans and the game stay out between your words. Echo cancellation and
 automatic volume are on by default, and a music-quality mode sends 128 kbps
 without voice filters. Settings has a sound test to hear yourself as friends

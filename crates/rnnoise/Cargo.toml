@@ -1,0 +1,11 @@
+[package]
+name = "zrzur-rnnoise"
+version = "0.1.0"
+edition = "2021"
+# RNNoise and its model: BSD-3-Clause (COPYING); this wrapper: AGPL-3.0-only
+license = "AGPL-3.0-only AND BSD-3-Clause"
+description = "RNNoise 0.2 with its little model, as the Zrzur app runs it in calls"
+publish = false
+
+[build-dependencies]
+cc = "1"

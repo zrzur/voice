@@ -105,8 +105,20 @@ enum Cmd {
     Bound(Combo),
     /// The overlay key: show or hide the overlay
     ToggleOverlay,
-    /// Share your screen in the call, or stop
+    /// The share key: your screen in the call (the one picked last, at the
+    /// quality chosen), or out again
     ToggleShare,
+    /// The share button: stop sharing, or ask which screen and how good
+    ShareAsk,
+    /// The screens to pick from and the account's limits came: (the call's
+    /// join number, what the account allows, the screens)
+    /// join number, what the account allows, the screens, the apps' windows)
+    ShareChoices(u64, screen::Limit, Vec<screen::Screen>, Vec<screen::Screen>),
+    /// Picked in the share window: (0 a screen, 1 an app; its place in its
+    /// list; the quality's place)
+    ShareGo(i32, i32, i32),
+    /// The share window was closed without sharing
+    ShareCancel,
     /// A share started (or could not): (the call's join number, the share)
     ShareStarted(u64, anyhow::Result<screen::Share>),
     PttHeld(bool),
@@ -124,6 +136,8 @@ enum Cmd {
     FocusServer(String),
     /// Write the settings file (a moment after the last change)
     SaveSettings,
+    /// The window came to the front (true) or went to the background
+    Focus(bool),
     Quit,
 }
 
@@ -153,6 +167,8 @@ struct View {
     sharing_me: bool,
     share_busy: bool,
     share_label: String,
+    /// The window to pick a screen and a quality is open
+    share_picker: bool,
     /// The server you are inside (its heading); an empty id on the list of servers
     server: Row,
     muted: bool,
@@ -299,6 +315,8 @@ struct Controller {
     /// Your screen in the call, and a share on its way
     share: Option<screen::Share>,
     share_busy: bool,
+    /// The share window: what it offers (none while closed)
+    share_pick: Option<SharePick>,
     demo_sharing: bool,
     call_channel: Option<String>,
     call_state: String,
@@ -357,6 +375,8 @@ struct Controller {
     chat_media: parking_lot::Mutex<HashSet<String>>,
     /// Sample data, no account (ZRZUR_DEMO): no requests to the server
     demo: bool,
+    /// The window is in front (a new message there is read at once)
+    focused: bool,
 }
 
 /// A call ends: its sound stops at once, the room is closed in the
@@ -705,6 +725,9 @@ impl Controller {
             server: server_head,
             sharing_me: self.share.is_some() || self.demo_sharing,
             share_busy: self.share_busy,
+            share_picker: self.share_pick.as_ref().is_some_and(|p| p.number == self.call_number)
+                && (self.call.is_some() || self.demo)
+                && self.call_state == "Connected",
             share_label: self.share.as_ref().map(|s| s.limit.label()).unwrap_or_else(|| if self.demo_sharing { "1080p 60".into() } else { String::new() }),
             muted: self.muted,
             deafened: self.deafened,
@@ -782,10 +805,15 @@ impl Controller {
         self.shared.ptt_mode.store(self.settings.push_to_talk, Ordering::Relaxed);
         self.shared.ptt_open.store(self.ptt_held, Ordering::Relaxed);
         self.shared.deafened.store(self.deafened, Ordering::Relaxed);
-        let strong = self.settings.isolation >= 2 && !self.settings.high_quality;
-        self.shared.rnnoise.store(strong, Ordering::Relaxed);
-        self.shared.gate.store(strong, Ordering::Relaxed);
-        let ai = self.settings.isolation >= 3 && !self.settings.high_quality;
+        // the app's levels: Off, Standard (RNNoise), Strong (RNNoise that
+        // also quietens what is not speech), AI (DeepFilterNet); music: none
+        let music = self.settings.high_quality;
+        self.shared.rnnoise.store(self.settings.isolation >= 1 && !music, Ordering::Relaxed);
+        self.shared.strong.store(self.settings.isolation == 2 && !music, Ordering::Relaxed);
+        // input sensitivity, as the app: off with push to talk (the key
+        // decides) and with music (quiet passages must not be cut)
+        self.shared.gate.store(!self.settings.push_to_talk && !music, Ordering::Relaxed);
+        let ai = self.settings.isolation >= 3 && !music;
         self.shared.set_ai(ai);
         if ai && (self.call.is_some() || self.mic_test.is_some()) {
             self.shared.load_deep();
@@ -992,16 +1020,13 @@ impl Controller {
             .map(|(_, b)| *b)
             .unwrap_or(64_000);
         let music = self.settings.high_quality;
-        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice } }
+        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice }, music }
     }
 
     /// Music mode turns every voice treatment off (they damage music).
     fn apply_processing(&self) {
         let s = &self.settings;
-        let hq = s.high_quality;
-        // the AI level cleans the noise itself: WebRTC's only at 1 and 2
-        let webrtc_noise = (1..=2).contains(&s.isolation) && !hq;
-        self.shared.set_processing(s.echo_cancellation && !hq, webrtc_noise, s.auto_gain && !hq);
+        self.shared.set_processing(s.echo_cancellation, s.auto_gain, s.high_quality);
         self.sync_audio_flags();
     }
 
@@ -1022,9 +1047,54 @@ impl Controller {
         });
     }
 
+    /// Put a screen in the call: `limit` what the account allows (asked
+    /// for when not known), `screen` the one picked (none: the main one),
+    /// `choice` the quality (see `Limit::pick`). False when no call to share in.
+    fn begin_share(&mut self, limit: Option<screen::Limit>, what: Option<(screen::Kind, u64)>, choice: u8) -> bool {
+        if self.share_busy || self.share.is_some() {
+            return false;
+        }
+        let Some(call) = &self.call else { return false };
+        if self.call_state != "Connected" {
+            return false;
+        }
+        self.share_busy = true;
+        let room = call.room();
+        let (tx, api, number) = (self.tx.clone(), self.api.clone(), self.call_number);
+        let server = self.call_channel.as_deref().and_then(|c| self.model.server_of(c)).map(|s| s.id.clone());
+        tokio::spawn(async move {
+            let limit = match limit {
+                Some(l) => l,
+                None => share_limit(&api, server.as_deref()).await,
+            };
+            let result = screen::start(&room, what, limit.pick(choice)).await;
+            let _ = tx.send(Cmd::ShareStarted(number, result));
+        });
+        true
+    }
+
+    /// A message came while the window is in the background: its taskbar
+    /// button flashes (the Dock icon jumps on a Mac) until it is in front;
+    /// the tray icon's dot and the side button's dot show it as well
+    fn ping(&self) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            use slint::winit_030::winit::window::UserAttentionType;
+            use slint::winit_030::WinitWindowAccessor;
+            if let Some(ui) = ui.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    if !w.has_focus() {
+                        w.request_user_attention(Some(UserAttentionType::Informational));
+                    }
+                });
+            }
+        });
+    }
+
     /// Take your screen out of the call
     fn end_share(&mut self) {
         self.share_busy = false;
+        self.share_pick = None;
         self.demo_sharing = false;
         let Some(share) = self.share.take() else { return };
         match &self.call {
@@ -1557,6 +1627,7 @@ impl Controller {
                     "overlay-speaking-only" => self.settings.overlay_speaking_only = on,
                     "dock" => self.settings.dock = on,
                     "dock-autotuck" => self.settings.dock_autotuck = on,
+                    "notify-messages" => self.settings.notify_messages = on,
                     "hide-from-capture" => {
                         self.settings.hide_from_capture = on;
                         privacy::HIDE.store(on, Ordering::Relaxed);
@@ -1634,30 +1705,167 @@ impl Controller {
                     self.end_share();
                     return true;
                 }
-                if self.share_busy {
+                // the key shares the screen picked last, without asking (a
+                // game in front keeps its place)
+                let (id, choice) = (self.settings.share_screen, self.settings.share_quality);
+                let kind = if self.settings.share_kind == 1 { screen::Kind::Window } else { screen::Kind::Screen };
+                if !self.begin_share(None, (id != 0).then_some((kind, id)), choice) {
                     return false;
                 }
-                let Some(call) = &self.call else { return false };
-                if self.call_state != "Connected" {
+            }
+            Cmd::ShareAsk => {
+                if self.demo {
+                    // no call server: the window with this computer's
+                    // screens, at Plus limits
+                    if self.demo_sharing || self.call_channel.is_none() {
+                        self.demo_sharing = false;
+                        return true;
+                    }
+                    if self.share_busy || self.share_pick.is_some() {
+                        return false;
+                    }
+                    self.share_busy = true;
+                    let (tx, number) = (self.tx.clone(), self.call_number);
+                    tokio::spawn(async move {
+                        let (screens, apps) = tokio::task::spawn_blocking(|| (screen::list_screens(), screen::list_windows()))
+                            .await
+                            .unwrap_or_default();
+                        let plus = screen::Limit { width: 1920, height: 1080, fps: 60 };
+                        let _ = tx.send(Cmd::ShareChoices(number, plus, screens, apps));
+                    });
+                    return true;
+                }
+                if self.share.is_some() {
+                    self.end_share();
+                    return true;
+                }
+                if self.share_busy || self.share_pick.is_some() || self.call.is_none() || self.call_state != "Connected" {
                     return false;
                 }
                 self.share_busy = true;
-                let room = call.room();
                 let (tx, api, number) = (self.tx.clone(), self.api.clone(), self.call_number);
                 let server = self.call_channel.as_deref().and_then(|c| self.model.server_of(c)).map(|s| s.id.clone());
-                let choice = self.settings.share_quality;
                 tokio::spawn(async move {
-                    // what your account (Plus) and the server's level allow
-                    let limit = match api.entitlements(server.as_deref()).await {
-                        Ok(v) => screen::Limit::from_entitlements(&v),
-                        Err(e) => {
-                            log::info!("screen share limits: {e:#}");
-                            screen::Limit::BASIC
-                        }
-                    };
-                    let result = screen::start(&room, 0, limit.pick(choice)).await;
-                    let _ = tx.send(Cmd::ShareStarted(number, result));
+                    let limit = share_limit(&api, server.as_deref()).await;
+                    let (screens, apps) = tokio::task::spawn_blocking(|| (screen::list_screens(), screen::list_windows()))
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx.send(Cmd::ShareChoices(number, limit, screens, apps));
                 });
+            }
+            Cmd::ShareChoices(number, limit, screens, apps) => {
+                self.share_busy = false;
+                if number != self.call_number || (self.call.is_none() && !self.demo) || self.call_state != "Connected" {
+                    return true;
+                }
+                if screens.is_empty() && apps.is_empty() {
+                    // a Mac: the system's own window asks which screen or app
+                    let choice = self.settings.share_quality;
+                    self.begin_share(Some(limit), None, choice);
+                    return true;
+                }
+                let qualities = share_qualities(limit);
+                let quality = qualities
+                    .iter()
+                    .position(|(c, _, _)| limit.pick(*c) == limit.pick(self.settings.share_quality))
+                    .unwrap_or(0);
+                // where it was left: the app picked last when it is still open
+                let last_app = (self.settings.share_kind == 1)
+                    .then(|| apps.iter().position(|s| s.id == self.settings.share_screen))
+                    .flatten();
+                // (the demo `share-apps`: on the apps, to look at them)
+                let demo_apps = self.demo && std::env::var("ZRZUR_DEMO").is_ok_and(|k| k == "share-apps");
+                let tab = if last_app.is_some() || screens.is_empty() || demo_apps { 1 } else { 0 };
+                let picked = screens.iter().position(|s| s.id == self.settings.share_screen).unwrap_or(0);
+                let app_picked = last_app.unwrap_or(0);
+                let offered: Vec<(&'static str, String, &'static str)> =
+                    qualities.iter().map(|(c, name, label)| (*name, label.clone(), share_hint(*c))).collect();
+                type Card = (String, String, bool, Option<(u32, u32, Vec<u8>)>);
+                let cards_of = |list: &[screen::Screen]| -> Vec<Card> {
+                    list.iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let size = if s.width > 0 { format!("{} \u{d7} {}", s.width, s.height) } else { String::new() };
+                            (s.name.clone(), size, i == 0 && s.kind == screen::Kind::Screen, s.thumb.clone())
+                        })
+                        .collect()
+                };
+                let (cards, app_cards) = (cards_of(&screens), cards_of(&apps));
+                let ui = self.ui.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui.upgrade() else { return };
+                    let model = |cards: Vec<Card>| -> ModelRc<ShareScreen> {
+                        let cards: Vec<ShareScreen> = cards
+                            .into_iter()
+                            .map(|(name, size, main, thumb)| {
+                                let picture = thumb
+                                    .map(|(w, h, rgba)| {
+                                        slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&rgba, w, h))
+                                    })
+                                    .unwrap_or_default();
+                                ShareScreen { name: name.into(), size: size.into(), main, picture }
+                            })
+                            .collect();
+                        std::rc::Rc::new(VecModel::from(cards)).into()
+                    };
+                    ui.set_share_screens(model(cards));
+                    ui.set_share_apps(model(app_cards));
+                    ui.set_share_tab(tab);
+                    ui.set_share_app_picked(app_picked as i32);
+                    let offered: Vec<ShareQuality> = offered
+                        .into_iter()
+                        .map(|(name, label, hint)| ShareQuality { name: name.into(), label: label.into(), hint: hint.into() })
+                        .collect();
+                    ui.set_share_qualities(std::rc::Rc::new(VecModel::from(offered)).into());
+                    ui.set_share_screen_picked(picked as i32);
+                    ui.set_share_option_picked(quality as i32);
+                });
+                self.share_pick = Some(SharePick {
+                    number,
+                    limit,
+                    screens: screens.iter().map(|s| s.id).collect(),
+                    apps: apps.iter().map(|s| s.id).collect(),
+                    qualities: qualities.iter().map(|(c, _, _)| *c).collect(),
+                });
+            }
+            Cmd::ShareGo(tab, place, quality) => {
+                let Some(pick) = self.share_pick.take() else { return true };
+                if pick.number != self.call_number {
+                    return true;
+                }
+                let (kind, list) =
+                    if tab == 1 { (screen::Kind::Window, &pick.apps) } else { (screen::Kind::Screen, &pick.screens) };
+                // an app: exactly the one picked; a screen: the main one if unsure
+                let id = match kind {
+                    screen::Kind::Window => list.get(place.max(0) as usize).copied(),
+                    screen::Kind::Screen => list.get(place.max(0) as usize).or(list.first()).copied(),
+                };
+                let Some(id) = id else { return true };
+                let choice = pick.qualities.get(quality.max(0) as usize).copied().unwrap_or(0);
+                if self.demo {
+                    self.demo_sharing = true;
+                    return true;
+                }
+                self.settings.share_screen = id;
+                self.settings.share_kind = if kind == screen::Kind::Window { 1 } else { 0 };
+                self.settings.share_quality = choice;
+                self.save_settings();
+                self.begin_share(Some(pick.limit), Some((kind, id)), choice);
+            }
+            Cmd::ShareCancel => {
+                self.share_pick = None;
+            }
+            Cmd::Focus(on) => {
+                if self.focused == on {
+                    return true;
+                }
+                self.focused = on;
+                // back in front on the chat: what came meanwhile is read
+                if on && self.chat_page.open {
+                    if let Some(c) = &mut self.chat {
+                        c.seen();
+                    }
+                }
             }
             Cmd::ShareStarted(number, result) => {
                 self.share_busy = false;
@@ -1695,6 +1903,11 @@ impl Controller {
                 self.sync_audio_flags();
             }
             Cmd::Tick => {
+                // the app being shared was closed: the share ends, and says so
+                if self.share.as_ref().is_some_and(|s| s.gone()) {
+                    self.end_share();
+                    self.show_error("The app you shared was closed, so sharing stopped.");
+                }
                 // a microphone or speakers that stopped working (or could
                 // not be opened): say so once, instead of a silent call
                 let trouble = self.shared.device_trouble();
@@ -1866,6 +2079,54 @@ fn sync_model<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: Vec<T>) 
     }
 }
 
+/// The share window, while open: what its places stand for
+struct SharePick {
+    /// The call it was opened in
+    number: u64,
+    /// What the account (Plus) and the server's level allow
+    limit: screen::Limit,
+    /// The screens' ids, in the window's order
+    screens: Vec<u64>,
+    /// The apps' windows' ids, in the window's order
+    apps: Vec<u64>,
+    /// The qualities offered (see `Limit::pick`), in the window's order
+    qualities: Vec<u8>,
+}
+
+/// What your account (Plus) and the server's level let you share
+async fn share_limit(api: &Api, server: Option<&str>) -> screen::Limit {
+    match api.entitlements(server).await {
+        Ok(v) => screen::Limit::from_entitlements(&v),
+        Err(e) => {
+            log::info!("screen share limits: {e:#}");
+            screen::Limit::BASIC
+        }
+    }
+}
+
+/// The qualities to offer: (the choice, its name, what it really is on
+/// this account, "1080p 60"); one the same as a better one is left out
+fn share_qualities(limit: screen::Limit) -> Vec<(u8, &'static str, String)> {
+    let mut out: Vec<(u8, &'static str, String)> = Vec::new();
+    for (choice, name) in [(0u8, "Best"), (1, "Smooth"), (2, "Light")] {
+        let l = limit.pick(choice);
+        if out.iter().any(|(c, _, _)| limit.pick(*c) == l) {
+            continue;
+        }
+        out.push((choice, name, l.label()));
+    }
+    out
+}
+
+/// A line under the quality picked
+fn share_hint(choice: u8) -> &'static str {
+    match choice {
+        0 => "The sharpest picture",
+        1 => "Smoother, for fast games",
+        _ => "Easy on the game and the line",
+    }
+}
+
 fn apply(ui: &AppWindow, v: View) {
     if ui.get_page() != v.page {
         ui.set_page(v.page.into());
@@ -1898,6 +2159,13 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_server_head(v.server);
     ui.set_sharing_me(v.sharing_me);
     ui.set_share_busy(v.share_busy);
+    if ui.get_share_picker_open() != v.share_picker {
+        ui.set_share_picker_open(v.share_picker);
+        if !v.share_picker {
+            // its pictures of the screens go with it
+            ui.set_share_screens(slint::ModelRc::default());
+        }
+    }
     ui.set_share_label(v.share_label.into());
     ui.set_muted(v.muted);
     ui.set_deafened(v.deafened);
@@ -1910,6 +2178,7 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_dock_on(v.dock.on);
     ui.set_dock_autotuck(v.settings.dock_autotuck);
     ui.set_hide_from_capture(v.settings.hide_from_capture);
+    ui.set_notify_messages(v.settings.notify_messages);
     ui.set_share_quality(v.settings.share_quality as i32);
     ui.set_share_key_label(Combo::from_code(&v.settings.share_key).map(|c| c.label()).unwrap_or_default().into());
     ui.set_dock_side(v.dock.side as i32);
@@ -1950,6 +2219,7 @@ fn apply(ui: &AppWindow, v: View) {
     TRAY.with(|t| {
         if let Some(t) = t.borrow().as_ref() {
             t.update(v.in_call, v.muted || v.deafened, v.deafened);
+            t.set_unread(if v.settings.notify_messages { v.dock.unread.max(0) as u32 } else { 0 });
         }
     });
 }
@@ -2130,13 +2400,30 @@ fn main_after_backend() -> anyhow::Result<()> {
         // Windows does not run our key listener while this window is in
         // front: choosing a key in the settings, or a shortcut with the
         // window open, would do nothing. The window passes them on itself.
+        // and whether it is in front: a message is read, or waits (see Cmd::Focus)
+        #[cfg(not(target_os = "windows"))]
+        {
+            use slint::winit_030::winit::event::WindowEvent;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            let t = tx.clone();
+            ui.window().on_winit_window_event(move |_, event| {
+                if let WindowEvent::Focused(on) = event {
+                    let _ = t.send(Cmd::Focus(*on));
+                }
+                EventResult::Propagate
+            });
+        }
         #[cfg(target_os = "windows")]
         {
             use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
             use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
             use slint::winit_030::{EventResult, WinitWindowAccessor};
-            ui.window().on_winit_window_event(|_, event| {
+            let t = tx.clone();
+            ui.window().on_winit_window_event(move |_, event| {
                 match event {
+                    WindowEvent::Focused(on) => {
+                        let _ = t.send(Cmd::Focus(*on));
+                    }
                     WindowEvent::KeyboardInput { event, .. } => {
                         if let Some(input) = event.physical_key.to_scancode().and_then(zrzur_hotkey::key_from_scancode) {
                             zrzur_hotkey::feed(input, event.state == ElementState::Pressed);
@@ -2161,9 +2448,11 @@ fn main_after_backend() -> anyhow::Result<()> {
         }
     }
 
-    let settings = Settings::load();
-    // the demo is for screenshots of the design: it stays capturable
+    // the demo is for screenshots of the design: it stays capturable, and
+    // starts from the default settings (the person's own are not read, so
+    // their side button or hidden start do not hide the window shown)
     let demo_run = std::env::var_os("ZRZUR_DEMO").is_some();
+    let settings = if demo_run { Settings::default() } else { Settings::load() };
     privacy::HIDE.store(settings.hide_from_capture && !demo_run, Ordering::Relaxed);
     // the size the person left the window at
     if settings.window_width > 0.0 && settings.window_height > 0.0 {
@@ -2189,7 +2478,11 @@ fn main_after_backend() -> anyhow::Result<()> {
         let t = tx.clone();
         ui.on_leave(move || drop(t.send(Cmd::Leave)));
         let t = tx.clone();
-        ui.on_toggle_share(move || drop(t.send(Cmd::ToggleShare)));
+        ui.on_toggle_share(move || drop(t.send(Cmd::ShareAsk)));
+        let t = tx.clone();
+        ui.on_share_go(move |tab, place, quality| drop(t.send(Cmd::ShareGo(tab, place, quality))));
+        let t = tx.clone();
+        ui.on_share_cancel(move || drop(t.send(Cmd::ShareCancel)));
         let t = tx.clone();
         ui.on_toggle_mute(move || drop(t.send(Cmd::ToggleMute)));
         let t = tx.clone();
@@ -2374,6 +2667,7 @@ fn main_after_backend() -> anyhow::Result<()> {
         call: None,
         share: None,
         share_busy: false,
+        share_pick: None,
         demo_sharing: false,
         call_channel: None,
         call_state: String::new(),
@@ -2412,6 +2706,7 @@ fn main_after_backend() -> anyhow::Result<()> {
         chat_page: Default::default(),
         chat_media: Default::default(),
         demo: false,
+        focused: true,
     };
 
     runtime.spawn(async move {
@@ -2447,7 +2742,7 @@ fn main_after_backend() -> anyhow::Result<()> {
             if kind == "server" || kind == "share" {
                 controller.settings.only_server = "s1".into();
             }
-            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "commands" || kind == "options" || kind == "share" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
+            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "commands" || kind == "options" || kind == "share" || kind == "share-pick" || kind == "share-apps" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
@@ -2483,6 +2778,10 @@ fn main_after_backend() -> anyhow::Result<()> {
                 // your screen in the call
                 if kind == "share" {
                     controller.demo_sharing = true;
+                }
+                // the share window: which screen, how good
+                if kind == "share-pick" || kind == "share-apps" {
+                    let _ = controller.tx.send(Cmd::ShareAsk);
                 }
             }
         } else { match saved {
@@ -2604,4 +2903,28 @@ fn open_url(url: &str) {
 /// to check the design: `ZRZUR_WINDOWS_LOOK=1`.
 fn windows_look() -> bool {
     cfg!(target_os = "windows") || std::env::var("ZRZUR_WINDOWS_LOOK").is_ok_and(|v| v == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The share window offers what the account really gets, without the
+    /// same quality twice
+    #[test]
+    fn share_qualities_say_what_they_are() {
+        let plus = screen::Limit { width: 1920, height: 1080, fps: 60 };
+        let offered: Vec<(&str, String)> = share_qualities(plus).into_iter().map(|(_, n, l)| (n, l)).collect();
+        assert_eq!(
+            offered,
+            [("Best", "1080p 60".to_string()), ("Smooth", "720p 60".into()), ("Light", "720p 30".into())]
+        );
+        // the basic 720p 30: one choice only
+        let basic = share_qualities(screen::Limit::BASIC);
+        assert_eq!(basic.len(), 1);
+        assert_eq!(basic[0].0, 0);
+        // 1080p 30: smooth is light
+        let mid = share_qualities(screen::Limit { width: 1920, height: 1080, fps: 30 });
+        assert_eq!(mid.iter().map(|(c, _, _)| *c).collect::<Vec<_>>(), [0, 1]);
+    }
 }

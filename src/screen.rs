@@ -1,5 +1,5 @@
-//! Sharing your screen in the call, as the Zrzur app does: the whole screen,
-//! at the best size and frame rate your account (Plus) or the server's level
+//! Sharing your screen in the call, as the Zrzur app does: the whole screen
+//! the person picks (`list_screens`, with a picture of each), at the best size and frame rate your account (Plus) or the server's level
 //! allows (`GET /billing/entitlements`). The picture is taken by WebRTC's own
 //! screen capturer (Windows Graphics Capture / DXGI, ScreenCaptureKit on a
 //! Mac), turned to I420 here, made smaller when the screen is bigger than
@@ -84,11 +84,18 @@ pub fn fit(w: u32, h: u32, limit: Limit) -> (u32, u32) {
 /// A share going on: stopping it takes the picture out of the call
 pub struct Share {
     stop: Arc<AtomicBool>,
+    /// The app's window that was shared is gone (closed)
+    gone: Arc<AtomicBool>,
     sid: TrackSid,
     pub limit: Limit,
 }
 
 impl Share {
+    /// The app shared was closed: the share has nothing left to show
+    pub fn gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
     /// Take the screen out of the call
     pub async fn end(self, room: &Room) {
         self.stop.store(true, Ordering::Relaxed);
@@ -142,22 +149,187 @@ fn send_again(source: &NativeVideoSource, started: Instant, last: &Last) {
     }
 }
 
-/// Put your screen in the call. `screen`: which one (0 the main one).
-pub async fn start(room: &Room, screen: usize, limit: Limit) -> anyhow::Result<Share> {
+/// What is shared: a whole screen, or the window of one app
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Screen,
+    Window,
+}
+
+impl Kind {
+    fn source_type(self) -> DesktopCaptureSourceType {
+        match self {
+            Kind::Screen => DesktopCaptureSourceType::Screen,
+            Kind::Window => DesktopCaptureSourceType::Window,
+        }
+    }
+}
+
+/// A screen or an app's window the person can pick to share
+#[derive(Clone, Debug)]
+pub struct Screen {
+    pub kind: Kind,
+    /// The capturer's id of it (kept in the settings for the share key)
+    pub id: u64,
+    /// "Screen 1", or the window's title
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// A small picture of what is on it now (RGBA, THUMB wide)
+    pub thumb: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// How wide the picture of a screen in the picker is
+pub const THUMB: u32 = 320;
+
+/// The most app windows offered (the ones in front first)
+const MAX_WINDOWS: usize = 30;
+
+/// The screens of this computer, the main one first, each with a small
+/// picture of it. Takes one frame of each (a moment); call it off the UI
+/// and the async threads. On a Mac the system asks instead: empty.
+pub fn list_screens() -> Vec<Screen> {
+    list(Kind::Screen)
+}
+
+/// The apps' windows that can be shared, in front first, each with a small
+/// picture; Zrzur Voice's own windows are left out. Empty on a Mac.
+pub fn list_windows() -> Vec<Screen> {
+    list(Kind::Window)
+}
+
+fn list(kind: Kind) -> Vec<Screen> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let options = || {
+        let mut o = DesktopCapturerOptions::new(kind.source_type());
+        o.set_include_cursor(false);
+        o
+    };
+    let Some(lister) = DesktopCapturer::new(options()) else { return Vec::new() };
+    let mut sources = lister.get_source_list();
+    drop(lister);
+    if kind == Kind::Window {
+        sources.retain(|s| {
+            let t = s.title();
+            let t = t.trim();
+            !t.is_empty() && !t.starts_with("Zrzur Voice")
+        });
+        sources.truncate(MAX_WINDOWS);
+    }
+    // pictures for the whole list within a few seconds at most: a window
+    // that gives none in time is listed without one
+    let budget = Instant::now() + Duration::from_secs(4);
+    let wait = Duration::from_millis(if kind == Kind::Screen { 700 } else { 350 });
+    let mut out = Vec::new();
+    for (n, source) in sources.into_iter().enumerate() {
+        let title = source.title();
+        let name = match kind {
+            Kind::Window => title.trim().to_string(),
+            Kind::Screen if title.trim().is_empty() || title.trim().chars().all(|c| c.is_ascii_digit()) => {
+                format!("Screen {}", n + 1)
+            }
+            Kind::Screen => format!("Screen {} \u{b7} {}", n + 1, title.trim()),
+        };
+        let mut item = Screen { kind, id: source.id(), name, width: 0, height: 0, thumb: None };
+        if Instant::now() < budget {
+            if let Some(mut capturer) = DesktopCapturer::new(options()) {
+                let got: Arc<Mutex<Option<(u32, u32, (u32, u32, Vec<u8>))>>> = Arc::new(Mutex::new(None));
+                let g = got.clone();
+                capturer.start_capture(Some(source), move |result| {
+                    if let Ok(frame) = result {
+                        let (w, h) = (frame.width().max(0) as u32, frame.height().max(0) as u32);
+                        if let (Some(t), Ok(mut slot)) = (thumbnail(&frame, THUMB), g.lock()) {
+                            *slot = Some((w, h, t));
+                        }
+                    }
+                });
+                // the first frames can come late (Windows Graphics Capture)
+                let until = (Instant::now() + wait).min(budget);
+                while Instant::now() < until {
+                    capturer.capture_frame();
+                    if got.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if let Some((w, h, t)) = got.lock().ok().and_then(|mut g| g.take()) {
+                    (item.width, item.height, item.thumb) = (w, h, Some(t));
+                }
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// A screen's frame (BGRA) made `width` wide, as RGBA: each pixel the
+/// mean of the block it stands for, so text stays readable
+fn thumbnail(frame: &DesktopFrame, width: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = (frame.width().max(0) as usize, frame.height().max(0) as usize);
+    let stride = frame.stride() as usize;
+    let data = frame.data();
+    if w < 2 || h < 2 || data.len() < stride * (h - 1) + w * 4 {
+        return None;
+    }
+    Some(shrink(data, w, h, stride, width))
+}
+
+/// BGRA (w x h, rows `stride` bytes apart) to RGBA `width` wide (box filter)
+fn shrink(data: &[u8], w: usize, h: usize, stride: usize, width: u32) -> (u32, u32, Vec<u8>) {
+    let tw = (width as usize).min(w).max(1);
+    let th = (h * tw / w).max(1);
+    let mut out = vec![0u8; tw * th * 4];
+    for ty in 0..th {
+        let (y0, y1) = (ty * h / th, ((ty + 1) * h / th).max(ty * h / th + 1));
+        for tx in 0..tw {
+            let (x0, x1) = (tx * w / tw, ((tx + 1) * w / tw).max(tx * w / tw + 1));
+            // at most 4 x 4 samples a pixel: enough for a picture this small
+            let (sy, sx) = (((y1 - y0) / 4).max(1), ((x1 - x0) / 4).max(1));
+            let (mut b, mut g, mut r, mut n) = (0u32, 0u32, 0u32, 0u32);
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let i = y * stride + x * 4;
+                    b += data[i] as u32;
+                    g += data[i + 1] as u32;
+                    r += data[i + 2] as u32;
+                    n += 1;
+                    x += sx;
+                }
+                y += sy;
+            }
+            let o = (ty * tw + tx) * 4;
+            out[o..o + 4].copy_from_slice(&[(r / n) as u8, (g / n) as u8, (b / n) as u8, 255]);
+        }
+    }
+    (tw as u32, th as u32, out)
+}
+
+/// Put your screen in the call. `what`: the screen or the app's window
+/// picked (`list_screens`, `list_windows`); `None`, or a screen no longer
+/// there: the main screen. An app no longer there is an error: never the
+/// whole screen instead of one app.
+pub async fn start(room: &Room, what: Option<(Kind, u64)>, limit: Limit) -> anyhow::Result<Share> {
     let source = NativeVideoSource::new(
         VideoResolution { width: limit.width, height: limit.height },
         true,
     );
     let stop = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicU32::new(0));
+    let kind = what.map(|(k, _)| k).unwrap_or(Kind::Screen);
+    let wanted = what.map(|(_, id)| id);
 
     // the capturer lives on its own thread (it is not Send); it says at once
     // whether the screen can be taken
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     {
-        let (source, stop, sent) = (source.clone(), stop.clone(), sent.clone());
+        let (source, stop, sent, gone) = (source.clone(), stop.clone(), sent.clone(), gone.clone());
         std::thread::Builder::new().name("screen-share".into()).spawn(move || {
-            let mut options = DesktopCapturerOptions::new(DesktopCaptureSourceType::Screen);
+            let mut options = DesktopCapturerOptions::new(kind.source_type());
             options.set_include_cursor(true);
             let Some(mut capturer) = DesktopCapturer::new(options) else {
                 let _ = ready_tx.send(Err("This computer doesn't let Zrzur Voice see the screen.".into()));
@@ -166,9 +338,17 @@ pub async fn start(room: &Room, screen: usize, limit: Limit) -> anyhow::Result<S
             // on a Mac the system's own picker asks which screen (and the
             // permission to record it): no source is chosen here
             let screens = if cfg!(target_os = "macos") { Vec::new() } else { capturer.get_source_list() };
-            let chosen = screens.get(screen).or(screens.first()).cloned();
+            let found = screens.iter().find(|s| Some(s.id()) == wanted);
+            let chosen = match kind {
+                Kind::Screen => found.or(screens.first()).cloned(),
+                Kind::Window => found.cloned(),
+            };
             if chosen.is_none() && !cfg!(target_os = "macos") {
-                let _ = ready_tx.send(Err("No screen found to share.".into()));
+                let why = match kind {
+                    Kind::Screen => "No screen found to share.",
+                    Kind::Window => "That app is closed. Pick it again with the share button.",
+                };
+                let _ = ready_tx.send(Err(why.into()));
                 return;
             }
             let started = Instant::now();
@@ -191,7 +371,18 @@ pub async fn start(room: &Room, screen: usize, limit: Limit) -> anyhow::Result<S
             // one picture per frame time; a slow frame does not pile up
             let every = Duration::from_secs_f64(1.0 / limit.fps.max(1) as f64);
             let mut next = Instant::now();
+            let mut checked = Instant::now() - Duration::from_secs(2);
             while !stop.load(Ordering::Relaxed) {
+                // a frame failed: is the app's window still there (once a
+                // second at most)? Closed: nothing more to show. Minimised
+                // or busy: the last picture stays, as for a still screen.
+                if kind == Kind::Window && failed.swap(false, Ordering::Relaxed) && checked.elapsed() > Duration::from_secs(1) {
+                    checked = Instant::now();
+                    if !capturer.get_source_list().iter().any(|s| Some(s.id()) == wanted) {
+                        gone.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
                 fresh.store(false, Ordering::Relaxed);
                 capturer.capture_frame();
                 if !fresh.load(Ordering::Relaxed) {
@@ -233,7 +424,7 @@ pub async fn start(room: &Room, screen: usize, limit: Limit) -> anyhow::Result<S
         ..Default::default()
     };
     match room.local_participant().publish_track(LocalTrack::Video(track), options).await {
-        Ok(publication) => Ok(Share { stop, sid: publication.sid(), limit }),
+        Ok(publication) => Ok(Share { stop, gone, sid: publication.sid(), limit }),
         Err(e) => {
             stop.store(true, Ordering::Relaxed);
             anyhow::bail!("The call doesn't allow sharing your screen here ({e}).")
@@ -266,5 +457,30 @@ mod tests {
         assert_eq!(l.pick(2).fps, 30);
         assert_eq!(Limit::from_entitlements(&serde_json::json!({})), Limit::BASIC);
         assert_eq!(l.label(), "1080p 60");
+    }
+
+    /// The picture of a screen keeps its shape, its colours (BGRA to RGBA)
+    /// and the mean of what each pixel stands for
+    #[test]
+    fn a_screen_is_pictured_small() {
+        let (w, h) = (1920usize, 1080usize);
+        let stride = w * 4 + 64;
+        let mut data = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * stride + x * 4;
+                // left half blue, right half red
+                data[i..i + 4].copy_from_slice(if x < w / 2 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+            }
+        }
+        let (tw, th, rgba) = shrink(&data, w, h, stride, THUMB);
+        assert_eq!((tw, th), (320, 180));
+        assert_eq!(rgba.len(), 320 * 180 * 4);
+        assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
+        let right = (10 * 320 + 300) * 4;
+        assert_eq!(&rgba[right..right + 4], &[255, 0, 0, 255]);
+        // a screen smaller than the picture is not made bigger
+        let (tw, th, _) = shrink(&data, 100, 50, stride, THUMB);
+        assert_eq!((tw, th), (100, 50));
     }
 }
