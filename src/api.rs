@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const API_URL: &str = "https://api.zrzur.com";
+/// The largest picture read (avatars, icons, previews; 12 MB)
+const PICTURE_MAX: usize = 12 * 1024 * 1024;
 
 /// A signed-in session, as kept on this computer (see session.rs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,8 +24,11 @@ pub struct VoiceNode {
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub ws: String,
-    /// The file server (avatars, server icons)
+    /// The file server (avatars, server icons, files in messages)
     pub files: String,
+    /// Zrzur's link proxy: pictures of link previews come through it, never
+    /// from the other site (which would see your address)
+    pub proxy: Option<String>,
     pub nodes: Vec<VoiceNode>,
 }
 
@@ -53,12 +58,65 @@ pub struct Api {
     token: Option<String>,
 }
 
-/// The server's error body: `{ "type": "InvalidCredentials", ... }`
-fn error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let kind = serde_json::from_str::<Value>(body)
+/// The error's kind from the server's body: `{ "type": "InvalidCredentials", ... }`
+fn error_kind(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string));
-    match kind.as_deref() {
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+}
+
+/// Errors of reading or writing in the chat, where the same kinds mean
+/// something else than for joining a room
+fn chat_error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    match error_kind(body).as_deref() {
+        Some("MissingPermission") => anyhow!("You can't send messages in this chat."),
+        Some("InSlowmode") => anyhow!("Slow mode is on here. Wait a moment before the next message."),
+        Some("PayloadTooLarge") => anyhow!("That message is too long."),
+        Some("EmptyMessage") => anyhow!("Write something first."),
+        Some("AutoModBlocked") => anyhow!("This server's filter blocked that message."),
+        Some("BlockedLink") => {
+            let domain = serde_json::from_str::<Value>(body).ok().and_then(|v| v["domain"].as_str().map(str::to_string));
+            match domain {
+                Some(d) => anyhow!("Zrzur Shield blocked that message: {d} is a known scam site."),
+                None => anyhow!("Zrzur Shield blocked a link in that message."),
+            }
+        }
+        Some("Blocked") | Some("BlockedByOther") => anyhow!("You can't message this person."),
+        Some("DirectMessagesRestricted") => anyhow!("Their privacy settings don't allow your messages."),
+        Some("DirectMessagesPaused") => anyhow!("Messages between members who aren't friends are paused on a server you share."),
+        Some("NotFound") | Some("UnknownChannel") => anyhow!("This chat is gone."),
+        Some("RateLimited") => anyhow!("Too many messages. Wait a moment."),
+        _ => error_text(status, body),
+    }
+}
+
+/// Why a bot command could not run, in the Zrzur app's words
+fn interaction_error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    match v["type"].as_str() {
+        Some("ApplicationOffline") => anyhow!("The bot is offline right now."),
+        Some("ApplicationNotInstalled") => anyhow!("This bot is not available in this channel."),
+        Some("UnknownCommand") => anyhow!("This command no longer exists."),
+        Some("MissingPermission") => anyhow!("You are not allowed to do this."),
+        Some("FailedValidation") => match v["error"].as_str() {
+            Some(why) if !why.is_empty() => anyhow!("{why}"),
+            _ => anyhow!("Some of the values are not valid."),
+        },
+        Some("InteractionExpired") => anyhow!("This has expired."),
+        Some("TooManyRequests") | Some("RateLimited") => anyhow!("Slow down a little and try again."),
+        Some("Blocked") => anyhow!("You stopped this bot."),
+        Some("UnknownChannel") | Some("InvalidOperation") => anyhow!("Commands can't be used in this chat."),
+        _ => chat_error_text(status, body),
+    }
+}
+
+/// The words of a command's error (already plain)
+pub fn interaction_error(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+fn error_text(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    match error_kind(body).as_deref() {
         Some("InvalidCredentials") => anyhow!("Wrong email or password."),
         Some("InvalidToken") => anyhow!("That code is not right."),
         Some("CaptchaFailed") | Some("CaptchaRequired") => {
@@ -97,9 +155,23 @@ impl Api {
     }
 
     async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+        self.request(method, path, body, None, error_text).await
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        idempotency_key: Option<&str>,
+        errors: fn(reqwest::StatusCode, &str) -> anyhow::Error,
+    ) -> Result<Value> {
         let mut req = self.http.request(method, format!("{API_URL}{path}"));
         if let Some(token) = &self.token {
             req = req.header("X-Session-Token", token);
+        }
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
         }
         if let Some(body) = body {
             req = req.json(&body);
@@ -108,7 +180,7 @@ impl Api {
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
-            return Err(error_text(status, &text));
+            return Err(errors(status, &text));
         }
         if text.is_empty() {
             return Ok(Value::Null);
@@ -134,7 +206,11 @@ impl Api {
             })
             .unwrap_or_default();
         let files = v["features"]["autumn"]["url"].as_str().unwrap_or("https://cdn.zrzur.com").to_string();
-        Ok(ServerConfig { ws, files, nodes })
+        let proxy = (v["features"]["january"]["enabled"].as_bool() != Some(false))
+            .then(|| v["features"]["january"]["url"].as_str().map(|u| u.trim_end_matches('/').to_string()))
+            .flatten()
+            .filter(|u| !u.is_empty());
+        Ok(ServerConfig { ws, files, proxy, nodes })
     }
 
     fn device_name() -> String {
@@ -267,13 +343,27 @@ impl Api {
     /// address, never to the file server.
     pub async fn picture(&self, url: &str) -> Result<Vec<u8>> {
         let mut req = self.http.get(url);
-        if url.starts_with(API_URL) {
+        // the API itself, not a look-alike host (api.zrzur.com.example)
+        let own = url == API_URL || url.strip_prefix(API_URL).is_some_and(|rest| rest.starts_with('/'));
+        if own {
             if let Some(token) = &self.token {
                 req = req.header("X-Session-Token", token);
             }
         }
-        let res = req.send().await?.error_for_status()?;
-        Ok(res.bytes().await?.to_vec())
+        let mut res = req.send().await?.error_for_status()?;
+        // a picture is small: a huge file (a link preview of a video, a
+        // broken server) is not read into memory
+        if res.content_length().is_some_and(|n| n > PICTURE_MAX as u64) {
+            bail!("picture too large");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            if bytes.len() + chunk.len() > PICTURE_MAX {
+                bail!("picture too large");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     pub async fn user(&self, id: &str) -> Result<Value> {
@@ -288,5 +378,129 @@ impl Api {
         )
         .await?;
         Ok(())
+    }
+
+    /// The chat's last messages, newest first, with their authors:
+    /// `{ messages, users, members }`
+    pub async fn messages(&self, channel: &str, limit: u32) -> Result<Value> {
+        self.request(
+            reqwest::Method::GET,
+            &format!("/channels/{channel}/messages?limit={limit}&include_users=true&sort=Latest"),
+            None,
+            None,
+            chat_error_text,
+        )
+        .await
+    }
+
+    /// One message (one that a reply answers, older than the ones loaded)
+    pub async fn message(&self, channel: &str, id: &str) -> Result<Value> {
+        let path = format!("/channels/{}/messages/{}", path_segment(channel), path_segment(id));
+        self.request(reqwest::Method::GET, &path, None, None, chat_error_text).await
+    }
+
+    /// Send one message. `nonce` goes as the `Idempotency-Key`: the server
+    /// hands it back in the message, and refuses it a second time (a retry
+    /// gets a new one).
+    /// `reply`: the message this one answers (without pinging its author)
+    pub async fn send_message(&self, channel: &str, content: &str, nonce: &str, reply: Option<&str>) -> Result<Value> {
+        let mut body = json!({ "content": content });
+        if let Some(id) = reply {
+            body["replies"] = json!([{ "id": id, "mention": false }]);
+        }
+        self.request(reqwest::Method::POST, &format!("/channels/{channel}/messages"), Some(body), Some(nonce), chat_error_text)
+            .await
+    }
+
+    /// Change the words of your own message
+    pub async fn edit_message(&self, channel: &str, id: &str, content: &str) -> Result<Value> {
+        let path = format!("/channels/{}/messages/{}", path_segment(channel), path_segment(id));
+        self.request(reqwest::Method::PATCH, &path, Some(json!({ "content": content })), None, chat_error_text).await
+    }
+
+    /// Delete a message (yours, or anyone's with Manage Messages)
+    pub async fn delete_message(&self, channel: &str, id: &str) -> Result<()> {
+        let path = format!("/channels/{}/messages/{}", path_segment(channel), path_segment(id));
+        self.request(reqwest::Method::DELETE, &path, None, None, chat_error_text).await?;
+        Ok(())
+    }
+
+    /// What your account (and the server's level) allows: screen share size
+    /// and frame rate among them
+    pub async fn entitlements(&self, server: Option<&str>) -> Result<Value> {
+        let path = match server {
+            Some(s) => format!("/billing/entitlements?server={}", path_segment(s)),
+            None => "/billing/entitlements".to_string(),
+        };
+        self.send(reqwest::Method::GET, &path, None).await
+    }
+
+    /// The bot commands you may use in a server's channel
+    pub async fn server_commands(&self, server: &str, channel: &str) -> Result<Value> {
+        let path = format!("/servers/{}/commands?channel={}", path_segment(server), path_segment(channel));
+        self.send(reqwest::Method::GET, &path, None).await
+    }
+
+    /// The commands of a bot (a direct message with it)
+    pub async fn bot_commands(&self, bot: &str) -> Result<Value> {
+        self.send(reqwest::Method::GET, &format!("/bots/{}/commands", path_segment(bot)), None).await
+    }
+
+    /// Run a bot command; the answer comes through the events socket
+    pub async fn interaction(&self, body: Value) -> Result<Value> {
+        self.request(reqwest::Method::POST, "/interactions", Some(body), None, interaction_error_text).await
+    }
+
+    /// Ask a bot for values of the option being written; they come as
+    /// `InteractionAutocompleteResult` (or in the answer)
+    pub async fn autocomplete(&self, body: Value) -> Result<Value> {
+        self.request(reqwest::Method::POST, "/interactions/autocomplete", Some(body), None, interaction_error_text).await
+    }
+
+    /// Add (`on`) or take back your reaction
+    pub async fn react(&self, channel: &str, message: &str, emoji: &str, on: bool) -> Result<()> {
+        let method = if on { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+        let path = format!("/channels/{channel}/messages/{message}/reactions/{}", path_segment(emoji));
+        self.request(method, &path, None, None, chat_error_text).await?;
+        Ok(())
+    }
+}
+
+/// One part of an address, every byte that is not a letter or digit
+/// written as %XX (emoji in the reactions route)
+pub fn path_segment(text: &str) -> String {
+    text.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// A query value (the link proxy's `url=`)
+pub fn query_value(text: &str) -> String {
+    path_segment(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_errors_read_as_chat_errors() {
+        let bad = reqwest::StatusCode::FORBIDDEN;
+        let text = |body: &str| chat_error_text(bad, body).to_string();
+        assert_eq!(text(r#"{"type":"MissingPermission","permission":"SendMessage"}"#), "You can't send messages in this chat.");
+        assert_eq!(text(r#"{"type":"AutoModBlocked","rule":"no-spam"}"#), "This server's filter blocked that message.");
+        assert_eq!(text(r#"{"type":"BlockedLink","domain":"bad.example"}"#), "Zrzur Shield blocked that message: bad.example is a known scam site.");
+        // the same kind when joining a room reads as it did
+        assert_eq!(error_text(bad, r#"{"type":"MissingPermission"}"#).to_string(), "You don't have permission to join this room.");
+        // kinds only the general list knows still read
+        assert_eq!(text(r#"{"type":"RulesNotAccepted"}"#), "Accept this server's rules in the Zrzur app first.");
+        assert_eq!(text("not json"), "Request failed (403 Forbidden)");
+    }
+
+    #[test]
+    fn emoji_and_links_go_into_addresses_safely() {
+        assert_eq!(path_segment("👍"), "%F0%9F%91%8D");
+        assert_eq!(path_segment("01HQQQQQQQQQQQQQQQQQQQQQQQ"), "01HQQQQQQQQQQQQQQQQQQQQQQQ");
+        assert_eq!(query_value("https://a.b/c?d=e&f"), "https%3A%2F%2Fa%2Eb%2Fc%3Fd%3De%26f");
     }
 }

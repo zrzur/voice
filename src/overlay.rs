@@ -9,9 +9,11 @@
 //! anti-cheat has nothing to object to. Games in "borderless" or "windowed
 //! full screen" show it; "exclusive full screen" covers it.
 //!
-//! See-through: the software renderer has no transparency, so Windows makes
-//! one colour (the window's background) invisible and fades the rest; macOS
-//! shows one small panel and fades it as a whole.
+//! See-through: on Windows the overlay is a layered window fed with real
+//! see-through pixels (Slint draws it into a buffer with alpha, Windows
+//! blends it over the game): soft edges, see-through labels, nothing around
+//! them. macOS: a filter makes the black background clear, and the panel is
+//! faded as a whole.
 
 use crate::settings::Settings;
 use crate::{OverlayWindow, Person};
@@ -53,7 +55,17 @@ pub struct Overlay {
     corner: u8,
     opacity: f32,
     timer: slint::Timer,
+    /// Draws again a moment after a change (a new size, a picture that came)
+    again: slint::Timer,
+    /// What Windows shows now (drawn again only when it changes)
+    #[cfg(windows)]
+    painted: Vec<u8>,
+    /// Left out of screen captures as `privacy::HIDE` says (when last set)
+    private: Option<bool>,
 }
+
+/// The most people listed; the rest are "+N more"
+const MAX_SHOWN: usize = 8;
 
 impl Overlay {
     pub fn new(pictures: ModelRc<slint::Image>) -> Option<Self> {
@@ -63,9 +75,8 @@ impl Overlay {
         MAKING.with(|m| m.set(false));
         let ui = ui.ok()?;
         ui.global::<crate::Pictures>().set_list(pictures);
-        ui.set_keyed(cfg!(any(windows, target_os = "macos")));
-        #[cfg(target_os = "macos")]
-        ui.set_key(slint::Color::from_rgb_u8(0, 0, 0));
+        ui.set_clear(cfg!(windows));
+        ui.set_keyed(cfg!(target_os = "macos"));
         let people = std::rc::Rc::new(VecModel::<Person>::default());
         ui.set_people(ModelRc::from(people.clone()));
         Some(Self {
@@ -78,22 +89,39 @@ impl Overlay {
             corner: 0,
             opacity: 0.85,
             timer: slint::Timer::default(),
+            again: slint::Timer::default(),
+            #[cfg(windows)]
+            painted: Vec::new(),
+            private: None,
         })
     }
 
     /// The call's people and the settings, after each change
     pub fn update(&mut self, people: &[Person], settings: &Settings, in_call: bool) {
-        let list: Vec<Person> = people
+        let mut list: Vec<Person> = people
             .iter()
             .filter(|p| !settings.overlay_speaking_only || p.speaking)
             .cloned()
             .collect();
-        let want = settings.overlay && in_call && !list.is_empty();
+        let more = list.len().saturating_sub(MAX_SHOWN) as i32;
+        list.truncate(MAX_SHOWN);
+        // anything that changes what is drawn (only then is it painted:
+        // a call sends updates many times a second)
+        let mut touched = false;
+        if self.ui.get_more() != more {
+            self.ui.set_more(more);
+            touched = true;
+        }
+        // only while someone else is in the call with you (alone, there is
+        // nobody to show), and only when there is someone to list
+        let others = people.iter().any(|p| !p.me);
+        let want = settings.overlay && in_call && others && !list.is_empty();
         // only touch the model when something changed: no redraw otherwise
         let same = self.people.row_count() == list.len()
             && list.iter().enumerate().all(|(i, p)| self.people.row_data(i).as_ref() == Some(p));
         if !same {
             self.people.set_vec(list);
+            touched = true;
         }
         let scale = match settings.overlay_size {
             0 => 0.85,
@@ -102,9 +130,11 @@ impl Overlay {
         };
         if self.ui.get_scale() != scale {
             self.ui.set_scale(scale);
+            touched = true;
         }
         if self.ui.get_corner() != settings.overlay_corner as i32 {
             self.ui.set_corner(settings.overlay_corner as i32);
+            touched = true;
         }
         let opacity = settings.overlay_opacity.clamp(0.3, 1.0);
         let changed = self.always != settings.overlay_always
@@ -115,6 +145,7 @@ impl Overlay {
         self.opacity = opacity;
 
         if want != self.want || changed {
+            touched = true;
             self.want = want;
             if want {
                 // look again each second: games come and go
@@ -135,6 +166,51 @@ impl Overlay {
         } else if want && !same {
             // a bottom corner keeps its place as the list grows
             self.place(None);
+        }
+        if touched {
+            self.paint_soon();
+        }
+    }
+
+    /// Draw now, and once more a moment later (a size change reaches the
+    /// window after a moment; pictures arrive on their own)
+    fn paint_soon(&mut self) {
+        self.paint();
+        self.again.start(slint::TimerMode::SingleShot, Duration::from_millis(150), || {
+            OVERLAY.with(|o| {
+                if let Some(o) = o.borrow_mut().as_mut() {
+                    o.paint();
+                }
+            })
+        });
+    }
+
+    /// Windows: hand the overlay's pixels, with their see-through parts, to
+    /// the layered window (only when something changed). Elsewhere the
+    /// window draws itself.
+    fn paint(&mut self) {
+        #[cfg(windows)]
+        {
+            if !self.created || !self.shown {
+                return;
+            }
+            let shot = match self.ui.window().take_snapshot() {
+                Ok(shot) => shot,
+                Err(e) => return log::debug!("overlay: {e}"),
+            };
+            let bytes = shot.as_bytes();
+            if bytes == self.painted.as_slice() {
+                return;
+            }
+            let opacity = self.opacity;
+            let done = self
+                .ui
+                .window()
+                .with_winit_window(|w| native::paint(w, bytes, shot.width(), shot.height(), opacity))
+                .unwrap_or(false);
+            if done {
+                self.painted = bytes.to_vec();
+            }
         }
     }
 
@@ -161,12 +237,18 @@ impl Overlay {
         }
         self.place(front.area);
         self.set_shown(true);
+        // a picture may have come since the last look
+        self.paint();
     }
 
     /// Clicks through, never focused, on top, see-through
-    fn setup(&self) {
+    fn setup(&mut self) {
         let opacity = self.opacity;
         self.ui.window().with_winit_window(|w| native::setup(w, opacity));
+        // the new opacity (and, the first time, the first picture)
+        #[cfg(windows)]
+        self.painted.clear();
+        self.paint();
     }
 
     fn set_shown(&mut self, on: bool) {
@@ -175,6 +257,15 @@ impl Overlay {
         }
         self.shown = on;
         self.ui.window().with_winit_window(|w| native::show(w, on));
+        if on {
+            // out of streams and recordings (or back in), as Settings says
+            let hide = crate::privacy::HIDE.load(std::sync::atomic::Ordering::Relaxed);
+            if self.private != Some(hide) {
+                self.ui.window().with_winit_window(crate::privacy::apply);
+                self.private = Some(hide);
+            }
+            self.paint();
+        }
     }
 
     /// Into the chosen corner of the screen the game is on
@@ -214,6 +305,11 @@ thread_local! {
     static MAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Is the overlay window being made right now (for the window hook)?
+pub fn making() -> bool {
+    MAKING.with(|m| m.get())
+}
+
 /// Only for the overlay window: made without focus and kept out of the
 /// taskbar from the start (the window hook in main.rs)
 pub fn attributes(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
@@ -233,18 +329,20 @@ pub fn attributes(attrs: winit::window::WindowAttributes) -> winit::window::Wind
 mod native {
     use super::{winit, Area, Front};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SelectObject,
+        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-        HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetWindowThreadProcessId, IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+        ULW_ALPHA, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
-
-    /// The overlay's background, #010001, which Windows leaves out (0x00BBGGRR)
-    const KEY: u32 = 0x0001_0001;
 
     fn hwnd(w: &winit::window::Window) -> Option<HWND> {
         match w.window_handle().ok()?.as_raw() {
@@ -253,15 +351,83 @@ mod native {
         }
     }
 
-    pub fn setup(w: &winit::window::Window, opacity: f32) {
+    /// Opacity comes with each picture (paint)
+    pub fn setup(w: &winit::window::Window, _opacity: f32) {
         let _ = w.set_cursor_hittest(false);
         let Some(hwnd) = hwnd(w) else { return };
         unsafe {
+            // Windows 11 draws a 1 px border, round corners and a shadow
+            // around top-level windows: none of them here, only the people
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWA_BORDER_COLOR: u32 = 34;
+            const DWMWCP_DONOTROUND: u32 = 1;
+            const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+            for (attr, value) in [(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND), (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)] {
+                DwmSetWindowAttribute(hwnd, attr, &value as *const u32 as *const core::ffi::c_void, 4);
+            }
+            // layered: from now on Windows shows only what paint hands it
+            // (the window's own drawing is not shown)
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let want = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | want);
-            SetLayeredWindowAttributes(hwnd, KEY, (opacity * 255.0).round() as u8, LWA_COLORKEY | LWA_ALPHA);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Show gba (straight alpha, width x height, the window's size)
+    /// as the window, each pixel as see-through as it is, the whole faded to
+    /// opacity. False if Windows refused.
+    pub fn paint(w: &winit::window::Window, rgba: &[u8], width: u32, height: u32, opacity: f32) -> bool {
+        let Some(hwnd) = hwnd(w) else { return false };
+        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+            return false;
+        }
+        unsafe {
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // top-down rows, as the picture
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(std::ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                return false;
+            }
+            // Windows wants blue, green, red, alpha, with the colour already
+            // multiplied by the alpha
+            let out = std::slice::from_raw_parts_mut(bits as *mut u8, rgba.len());
+            for (o, px) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
+                let a = px[3] as u32;
+                let mul = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+                o[0] = mul(px[2]);
+                o[1] = mul(px[1]);
+                o[2] = mul(px[0]);
+                o[3] = a as u8;
+            }
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let old = SelectObject(dc, bitmap);
+            let size = SIZE { cx: width as i32, cy: height as i32 };
+            let from = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let ok = UpdateLayeredWindow(hwnd, std::ptr::null_mut(), std::ptr::null(), &size, dc, &from, 0, &blend, ULW_ALPHA);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DeleteObject(bitmap);
+            if ok == 0 {
+                log::debug!("overlay: UpdateLayeredWindow: {}", std::io::Error::last_os_error());
+            }
+            ok != 0
         }
     }
 
@@ -305,7 +471,13 @@ mod native {
             let m = info.rcMonitor;
             let area = Area { x: m.left, y: m.top, w: (m.right - m.left) as u32, h: (m.bottom - m.top) as u32 };
             let mut r: RECT = std::mem::zeroed();
-            let full_screen = GetWindowRect(fg, &mut r) != 0
+            // a maximised app with a title bar (a browser, this chat app)
+            // also covers the screen when the taskbar hides itself: it is
+            // not a game
+            let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+            let app_window = IsZoomed(fg) != 0 && style & WS_CAPTION == WS_CAPTION;
+            let full_screen = !app_window
+                && GetWindowRect(fg, &mut r) != 0
                 && r.left <= m.left
                 && r.top <= m.top
                 && r.right >= m.right

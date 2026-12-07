@@ -11,6 +11,7 @@ use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,6 +20,9 @@ use tokio::task::JoinHandle;
 pub enum CallEvent {
     /// Ids of the people speaking now (from the voice server)
     Speakers(Vec<String>),
+    /// Ids of the people sharing their screen in this call now (the LIVE
+    /// badge; the screens themselves are never downloaded)
+    Sharing(Vec<String>),
     Reconnecting,
     Reconnected,
     Ended(String),
@@ -67,10 +71,17 @@ pub struct Call {
     pub channel: String,
     room: Arc<Room>,
     mic: LocalAudioTrack,
-    _engine: audio::Engine,
+    engine: Option<audio::Engine>,
+    /// Where the microphone's frames go (for a new engine on a device change)
+    frames: mpsc::Sender<Vec<i16>>,
+    /// This call's number among the people heard (see `audio::Peer`)
+    tag: u64,
     tasks: Vec<JoinHandle<()>>,
     shared: Arc<Shared>,
 }
+
+/// Numbers the calls of this run (0 is "no call")
+static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
 
 pub struct Devices {
     pub input: String,
@@ -78,23 +89,37 @@ pub struct Devices {
 }
 
 /// Opus quality of what we send. Voice: the server's rate (64 kbps, more on
-/// supercharged servers) with DTX, so silence sends almost nothing. Music:
-/// at least 128 kbps and no DTX (it cuts quiet passages). RED always: a
+/// supercharged servers). Music: at least 128 kbps (its other difference, no
+/// voice treatment, is the microphone chain's). No DTX in either: its
+/// own silence detection clips the soft start and the fading end of words
+/// (and our microphone chain already sends silence between words when the
+/// gate is on, which Opus codes in very few bits anyway). RED always: a
 /// lost packet is covered by the next one.
 #[derive(Clone, Copy, Debug)]
 pub struct Quality {
     pub bitrate: u64,
-    pub music: bool,
 }
 
 fn publish_options(q: Quality) -> TrackPublishOptions {
     TrackPublishOptions {
         source: TrackSource::Microphone,
-        dtx: !q.music,
+        dtx: false,
         red: true,
         audio_encoding: Some(AudioEncoding { max_bitrate: q.bitrate }),
         ..Default::default()
     }
+}
+
+/// Who shares a screen in the room now, sorted (so a change is easy to see)
+fn sharing(room: &Room) -> Vec<String> {
+    let mut ids: Vec<String> = room
+        .remote_participants()
+        .into_values()
+        .filter(|p| p.track_publications().values().any(|t| t.source() == TrackSource::Screenshare))
+        .map(|p| p.identity().as_str().to_string())
+        .collect();
+    ids.sort();
+    ids
 }
 
 fn subscribe_if_voice(publication: &RemoteTrackPublication) {
@@ -104,6 +129,8 @@ fn subscribe_if_voice(publication: &RemoteTrackPublication) {
 }
 
 impl Call {
+    // the join's parts, each from a different place in the controller
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         channel: String,
         url: &str,
@@ -128,6 +155,7 @@ impl Call {
         // join first, then add the microphone only if this room lets you
         // speak: in a listen-only room (no Speak, server mute, the audience
         // of a stage) the call still works and you hear everyone
+        let tag = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
         let (room, mut room_events) = Room::connect(url, token, options).await?;
         let room = Arc::new(room);
         let rights = room.local_participant().permission();
@@ -152,7 +180,7 @@ impl Call {
             }
         });
 
-        let engine = audio::start(shared.clone(), devices.input, devices.output, frame_tx);
+        let engine = audio::start(shared.clone(), devices.input, devices.output, frame_tx.clone());
 
         // people already in the room
         for (_, p) in room.remote_participants() {
@@ -165,8 +193,26 @@ impl Call {
             let shared = shared.clone();
             let (room, mic) = (room.clone(), mic.clone());
             tokio::spawn(async move {
-                let mut readers: HashMap<String, JoinHandle<()>> = HashMap::new();
+                let mut readers = Readers::default();
+                let mut shared_screens = sharing(&room);
+                let _ = events.send(CallEvent::Sharing(shared_screens.clone()));
                 while let Some(event) = room_events.recv().await {
+                    // a screen share started or stopped, someone came or went
+                    if matches!(
+                        event,
+                        RoomEvent::Connected { .. }
+                            | RoomEvent::TrackPublished { .. }
+                            | RoomEvent::TrackUnpublished { .. }
+                            | RoomEvent::ParticipantConnected(_)
+                            | RoomEvent::ParticipantDisconnected(_)
+                            | RoomEvent::Reconnected
+                    ) {
+                        let now = sharing(&room);
+                        if now != shared_screens {
+                            shared_screens = now;
+                            let _ = events.send(CallEvent::Sharing(shared_screens.clone()));
+                        }
+                    }
                     match event {
                         RoomEvent::Connected { participants_with_tracks } => {
                             for (_, pubs) in participants_with_tracks {
@@ -179,7 +225,7 @@ impl Call {
                                 continue;
                             }
                             let id = participant.identity().as_str().to_string();
-                            shared.add_peer(&id, volumes.get(&id).copied().unwrap_or(1.0));
+                            shared.add_call_peer(tag, &id, volumes.get(&id).copied().unwrap_or(1.0));
                             let s = shared.clone();
                             let who = id.clone();
                             let reader = tokio::spawn(async move {
@@ -198,7 +244,7 @@ impl Call {
                                 if let Some(r) = readers.remove(&id) {
                                     r.abort();
                                 }
-                                shared.remove_peer(&id);
+                                shared.remove_call_peer(tag, &id);
                             }
                         }
                         RoomEvent::ParticipantDisconnected(participant) => {
@@ -206,7 +252,7 @@ impl Call {
                             if let Some(r) = readers.remove(&id) {
                                 r.abort();
                             }
-                            shared.remove_peer(&id);
+                            shared.remove_call_peer(tag, &id);
                         }
                         RoomEvent::ActiveSpeakersChanged { speakers } => {
                             let ids = speakers.iter().map(|p| p.identity().as_str().to_string()).collect();
@@ -233,13 +279,37 @@ impl Call {
                         _ => {}
                     }
                 }
-                for (_, r) in readers {
+                for (_, r) in readers.drain() {
                     r.abort();
                 }
             })
         };
 
-        Ok(Self { channel, room, mic, _engine: engine, tasks: vec![feeder, watcher], shared })
+        Ok(Self {
+            channel,
+            room,
+            mic,
+            engine: Some(engine),
+            frames: frame_tx,
+            tag,
+            tasks: vec![feeder, watcher],
+            shared,
+        })
+    }
+
+    /// Stop the microphone and speakers and forget this call's people now
+    /// (the room may take a moment longer to close).
+    pub fn stop_audio(&mut self) {
+        self.engine = None;
+        self.shared.clear_call_peers(self.tag);
+    }
+
+    /// Another microphone or speakers, in the call: only the devices are
+    /// opened again (the call, and what others see, stays as it is).
+    pub fn set_devices(&mut self, devices: Devices) {
+        // the old streams close before the new ones open
+        self.engine = None;
+        self.engine = Some(audio::start(self.shared.clone(), devices.input, devices.output, self.frames.clone()));
     }
 
     /// Mute shows as muted to everyone (the track stops sending).
@@ -251,11 +321,50 @@ impl Call {
         }
     }
 
+    /// The room (to share a screen in it)
+    pub fn room(&self) -> Arc<Room> {
+        self.room.clone()
+    }
+
     pub async fn leave(self) {
         let _ = self.room.close().await;
+        // the rest happens in drop
+    }
+}
+
+/// Who is heard: one reading task per voice track. When the watcher is
+/// stopped (the call ends), its readers stop with it, never left running.
+#[derive(Default)]
+struct Readers(HashMap<String, JoinHandle<()>>);
+
+impl std::ops::Deref for Readers {
+    type Target = HashMap<String, JoinHandle<()>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Readers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        for (_, t) in self.0.drain() {
+            t.abort();
+        }
+    }
+}
+
+/// A call that ends in any way (left, a join no longer wanted, a leave that
+/// took too long) stops its tasks and devices and forgets only its own people.
+impl Drop for Call {
+    fn drop(&mut self) {
         for t in &self.tasks {
             t.abort();
         }
-        self.shared.clear_peers();
+        self.stop_audio();
     }
 }

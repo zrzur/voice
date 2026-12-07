@@ -13,6 +13,8 @@ use std::collections::HashMap;
 pub const VIEW_CHANNEL: u64 = 1 << 20;
 pub const READ_HISTORY: u64 = 1 << 21;
 pub const SEND_MESSAGE: u64 = 1 << 22;
+pub const MANAGE_MESSAGES: u64 = 1 << 23;
+pub const REACT: u64 = 1 << 29;
 pub const INVITE_OTHERS: u64 = 1 << 25;
 pub const SEND_EMBEDS: u64 = 1 << 26;
 pub const UPLOAD_FILES: u64 = 1 << 27;
@@ -65,11 +67,16 @@ pub struct Role {
     /// 0 is the highest role; a higher rank is applied first and loses
     pub rank: i64,
     pub permissions: Override,
+    /// Its name and colour (names of its members in the chat)
+    pub name: String,
+    pub colour: Option<String>,
 }
 
 /// A category's overrides, used by the channels that follow it.
 #[derive(Clone, Debug, Default)]
 pub struct Category {
+    /// Its name, as a heading in the server's channel list
+    pub title: String,
     pub channels: Vec<String>,
     pub default: Option<Override>,
     pub roles: HashMap<String, Override>,
@@ -164,7 +171,7 @@ impl ServerRules<'_> {
             .iter()
             .filter_map(|id| Some((self.roles.get(id)?.rank, *overrides(id)?)))
             .collect();
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
         list.into_iter().map(|(_, o)| o).collect()
     }
 
@@ -174,7 +181,7 @@ impl ServerRules<'_> {
             .iter()
             .filter_map(|id| self.roles.get(id).map(|r| (r.rank, r.permissions)))
             .collect();
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
         list.into_iter().map(|(_, o)| o).collect()
     }
 
@@ -301,10 +308,10 @@ mod tests {
     fn roles() -> HashMap<String, Role> {
         let mut r = HashMap::new();
         // rank 0 = top
-        r.insert("mod".into(), Role { rank: 0, permissions: Override { allow: MOVE_MEMBERS, deny: 0 } });
-        r.insert("vip".into(), Role { rank: 1, permissions: Override { allow: CONNECT, deny: 0 } });
-        r.insert("muted".into(), Role { rank: 2, permissions: Override { allow: 0, deny: SPEAK } });
-        r.insert("admin".into(), Role { rank: 3, permissions: Override { allow: ADMINISTRATOR, deny: 0 } });
+        r.insert("mod".into(), Role { rank: 0, permissions: Override { allow: MOVE_MEMBERS, deny: 0 }, name: String::new(), colour: None });
+        r.insert("vip".into(), Role { rank: 1, permissions: Override { allow: CONNECT, deny: 0 }, name: String::new(), colour: None });
+        r.insert("muted".into(), Role { rank: 2, permissions: Override { allow: 0, deny: SPEAK }, name: String::new(), colour: None });
+        r.insert("admin".into(), Role { rank: 3, permissions: Override { allow: ADMINISTRATOR, deny: 0 }, name: String::new(), colour: None });
         r
     }
 
@@ -395,6 +402,7 @@ mod tests {
             channels: vec!["v1".into()],
             default: Some(Override { allow: 0, deny: CONNECT }),
             roles: HashMap::new(),
+            ..Default::default()
         }];
         let own = RoomRules { synced: true, ..Default::default() };
         assert_eq!(calc(Some(&member(&[])), &own, &cats) & CONNECT, 0);

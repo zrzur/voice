@@ -23,6 +23,11 @@ pub struct Settings {
     pub push_to_talk: bool,
     /// `key:49` or `mouse:3`
     pub ptt_key: String,
+    /// Keys that work anywhere, inside games too (empty: none):
+    /// mute, deafen, show or hide the overlay
+    pub mute_key: String,
+    pub deafen_key: String,
+    pub overlay_key: String,
     pub start_minimised: bool,
     /// Open with the computer (a login item)
     pub open_at_login: bool,
@@ -49,7 +54,36 @@ pub struct Settings {
     /// Which sound defaults this file has seen (0: from before 0.1.2)
     #[serde(default)]
     pub sound_defaults: u8,
+    /// The window's size as the person left it, in logical pixels
+    /// (0: never resized, the app's own size)
+    pub window_width: f32,
+    pub window_height: f32,
+    /// The side button: closing the window tucks it into a screen edge,
+    /// leaving a small handle there (over games too) that slides it out
+    pub dock: bool,
+    /// 0 right, 1 left, 2 top
+    pub dock_side: u8,
+    /// Where the handle sits along its edge, 0.0..=1.0
+    pub dock_place: f32,
+    /// The key that slides the window out on the chat (and back)
+    pub chat_key: String,
+    /// Show only this server in the list (empty: all of them)
+    pub only_server: String,
+    /// Out from the side button, the window slides away by itself once you
+    /// click back into the game (off: it stays until you close it)
+    pub dock_autotuck: bool,
+    /// Screen share: 0 the best your account allows, 1 smooth (720p), 2 light (720p30)
+    pub share_quality: u8,
+    /// The key that starts and stops sharing your screen
+    pub share_key: String,
+    /// Zrzur Voice's windows are left out of screen captures: a stream or
+    /// a recording (OBS, Discord, the Game Bar) never shows your chats
+    pub hide_from_capture: bool,
 }
+
+/// What the window may be: the same limits as app.slint's AppWindow
+pub const WINDOW_MIN: (f32, f32) = (260.0, 380.0);
+pub const WINDOW_MAX: (f32, f32) = (900.0, 1400.0);
 
 /// 1: noise isolation starts at Standard, like the Zrzur app (it was Strong)
 const SOUND_DEFAULTS: u8 = 1;
@@ -66,6 +100,9 @@ impl Default for Settings {
             high_quality: false,
             push_to_talk: false,
             ptt_key: String::new(),
+            mute_key: String::new(),
+            deafen_key: String::new(),
+            overlay_key: String::new(),
             start_minimised: false,
             open_at_login: false,
             mic_volume: 1.0,
@@ -73,13 +110,26 @@ impl Default for Settings {
             volumes: HashMap::new(),
             silenced: HashSet::new(),
             collapsed: Vec::new(),
-            overlay: true,
+            // off until the person turns it on, then only who is speaking
+            // (owner, 2026-12-06)
+            overlay: false,
             overlay_always: false,
-            overlay_speaking_only: false,
+            overlay_speaking_only: true,
             overlay_corner: 0,
             overlay_size: 1,
             overlay_opacity: 0.85,
             sound_defaults: SOUND_DEFAULTS,
+            window_width: 0.0,
+            window_height: 0.0,
+            dock: false,
+            dock_side: 0,
+            dock_place: 0.35,
+            chat_key: String::new(),
+            only_server: String::new(),
+            dock_autotuck: true,
+            share_quality: 0,
+            share_key: String::new(),
+            hide_from_capture: true,
         }
     }
 }
@@ -95,7 +145,31 @@ impl Settings {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         s.upgrade();
+        s.sanitize();
         s
+    }
+
+    /// Values from a file edited by hand (or by an older or newer version)
+    /// brought into their ranges, so nothing downstream sees nonsense.
+    fn sanitize(&mut self) {
+        let level = |v: f32| if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+        self.isolation = self.isolation.min(3);
+        self.overlay_corner = self.overlay_corner.min(3);
+        self.overlay_size = self.overlay_size.min(2);
+        self.dock_side = self.dock_side.min(2);
+        self.share_quality = self.share_quality.min(2);
+        self.dock_place = if self.dock_place.is_finite() { self.dock_place.clamp(0.0, 1.0) } else { 0.35 };
+        self.overlay_opacity = if self.overlay_opacity.is_finite() { self.overlay_opacity.clamp(0.3, 1.0) } else { 0.85 };
+        self.mic_volume = level(self.mic_volume);
+        self.speaker_volume = level(self.speaker_volume);
+        for v in self.volumes.values_mut() {
+            *v = level(*v);
+        }
+        // a size from a bigger screen or a hand-edited file: kept within what
+        // the window allows; nonsense means "never resized"
+        let side = |v: f32, (lo, hi): (f32, f32)| if v.is_finite() && v > 0.0 { v.clamp(lo, hi) } else { 0.0 };
+        self.window_width = side(self.window_width, (WINDOW_MIN.0, WINDOW_MAX.0));
+        self.window_height = side(self.window_height, (WINDOW_MIN.1, WINDOW_MAX.1));
     }
 
     /// Once: whoever still has the old default (Strong) gets Standard, the
@@ -118,6 +192,19 @@ impl Settings {
                 let _ = std::fs::rename(&tmp, &p);
             }
         }
+    }
+
+    /// The key saved for an action: "ptt", "mute", "deafen" or "overlay"
+    pub fn key_for(&mut self, action: &str) -> Option<&mut String> {
+        Some(match action {
+            "ptt" => &mut self.ptt_key,
+            "mute" => &mut self.mute_key,
+            "deafen" => &mut self.deafen_key,
+            "overlay" => &mut self.overlay_key,
+            "chat" => &mut self.chat_key,
+            "share" => &mut self.share_key,
+            _ => return None,
+        })
     }
 
     pub fn volume(&self, user: &str) -> f32 {
@@ -159,5 +246,48 @@ mod tests {
         ai.upgrade();
         assert_eq!(ai.isolation, 3);
         assert_eq!(Settings::default().isolation, 1);
+    }
+
+    #[test]
+    fn the_side_button_starts_off_and_stays_in_range() {
+        let s = Settings::default();
+        assert!(!s.dock && s.only_server.is_empty() && s.chat_key.is_empty());
+        let mut odd: Settings = serde_json::from_str(r#"{"dock": true, "dock_side": 9, "dock_place": 4.0}"#).unwrap();
+        odd.sanitize();
+        assert_eq!((odd.dock_side, odd.dock_place), (2, 1.0));
+        let mut chat = Settings::default();
+        *chat.key_for("chat").unwrap() = "key:13".into();
+        assert_eq!(chat.chat_key, "key:13");
+    }
+
+    #[test]
+    fn values_out_of_range_are_brought_back() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"isolation": 9, "overlay_corner": 7, "overlay_size": 5, "overlay_opacity": 4.0,
+                "mic_volume": -1.0, "speaker_volume": 9.0, "volumes": {"a": 3.5, "b": 0.5}}"#,
+        )
+        .unwrap();
+        s.sanitize();
+        assert_eq!((s.isolation, s.overlay_corner, s.overlay_size), (3, 3, 2));
+        assert_eq!((s.overlay_opacity, s.mic_volume, s.speaker_volume), (1.0, 0.0, 2.0));
+        assert_eq!((s.volumes["a"], s.volumes["b"]), (2.0, 0.5));
+        let mut nan = Settings { mic_volume: f32::NAN, overlay_opacity: f32::INFINITY, ..Default::default() };
+        nan.sanitize();
+        assert_eq!((nan.mic_volume, nan.overlay_opacity), (1.0, 0.85));
+    }
+
+    #[test]
+    fn window_size_stays_within_the_window_limits() {
+        let mut s: Settings = serde_json::from_str(r#"{"window_width": 100.0, "window_height": 5000.0}"#).unwrap();
+        s.sanitize();
+        assert_eq!((s.window_width, s.window_height), (WINDOW_MIN.0, WINDOW_MAX.1));
+        let mut ok: Settings = serde_json::from_str(r#"{"window_width": 320.0, "window_height": 500.0}"#).unwrap();
+        ok.sanitize();
+        assert_eq!((ok.window_width, ok.window_height), (320.0, 500.0));
+        // never resized, or nonsense: the app's own size
+        let mut none = Settings { window_width: f32::NAN, window_height: -3.0, ..Default::default() };
+        none.sanitize();
+        assert_eq!((none.window_width, none.window_height), (0.0, 0.0));
+        assert_eq!((Settings::default().window_width, Settings::default().window_height), (0.0, 0.0));
     }
 }

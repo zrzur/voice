@@ -10,6 +10,13 @@ pub struct User {
     pub name: String,
     /// File id of the avatar; none = the default picture
     pub avatar: Option<String>,
+    /// An official Zrzur account: its default picture is the logo, from the
+    /// server, as in the web app
+    pub official: bool,
+    /// You blocked them: their messages are hidden in the chat
+    pub blocked: bool,
+    /// A bot account (the BOT label in the chat)
+    pub bot: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +42,10 @@ pub enum ChannelKind {
     Voice { server: String, maker: bool },
     DirectMessage { recipients: Vec<String> },
     Group { recipients: Vec<String> },
-    /// Text-only, saved messages and anything else: not shown.
+    /// A server's text channel: not in the list; it can be a voice room's
+    /// chat (`Channel::chat`)
+    Text { server: String },
+    /// Saved messages and anything else: not shown.
     Other,
 }
 
@@ -49,6 +59,10 @@ pub struct Channel {
     /// A group's owner and what its members may do
     pub owner: Option<String>,
     pub group_permissions: Option<u64>,
+    /// A voice room's chat in Zrzur Voice, as its server's owner set it
+    /// (`voice.chat`): a text channel of the same server; none = the room's
+    /// own messages
+    pub chat: Option<String>,
 }
 
 /// Can you get into a room, and what can you do there?
@@ -70,11 +84,15 @@ pub struct Participant {
     pub joined_at: i64,
     pub publishing: bool,
     pub receiving: bool,
+    /// Sharing a screen now (the LIVE badge)
+    pub sharing: bool,
 }
 
 #[derive(Default)]
 pub struct Model {
     pub me: String,
+    /// Server emoji: id -> name (`:name:` in the chat)
+    pub emojis: HashMap<String, String>,
     pub users: HashMap<String, User>,
     pub servers: Vec<Server>,
     pub channels: HashMap<String, Channel>,
@@ -121,9 +139,14 @@ fn parse_channel(v: &Value) -> Option<Channel> {
         },
         "DirectMessage" => ChannelKind::DirectMessage { recipients: string_list(&v["recipients"]) },
         "Group" => ChannelKind::Group { recipients: string_list(&v["recipients"]) },
+        "TextChannel" if v["server"].is_string() => ChannelKind::Text { server: s(v, "server") },
         _ => ChannelKind::Other,
     };
-    let rules = if matches!(kind, ChannelKind::Voice { .. }) { RoomRules::parse(v) } else { RoomRules::default() };
+    let rules = if matches!(kind, ChannelKind::Voice { .. } | ChannelKind::Text { .. }) {
+        RoomRules::parse(v)
+    } else {
+        RoomRules::default()
+    };
     Some(Channel {
         id,
         name: s(v, "name"),
@@ -131,7 +154,13 @@ fn parse_channel(v: &Value) -> Option<Channel> {
         rules,
         owner: v["owner"].as_str().map(str::to_string),
         group_permissions: v["permissions"].as_u64().or_else(|| v["permissions"].as_i64().map(|n| n as u64)),
+        chat: voice_chat(&v["voice"]),
     })
+}
+
+/// `voice.chat`: the linked text channel, if one is set
+fn voice_chat(voice: &Value) -> Option<String> {
+    voice["chat"].as_str().filter(|c| !c.is_empty()).map(str::to_string)
 }
 
 fn parse_roles(v: &Value) -> HashMap<String, Role> {
@@ -142,6 +171,8 @@ fn parse_roles(v: &Value) -> HashMap<String, Role> {
                     let role = Role {
                         rank: r["rank"].as_i64().unwrap_or(0),
                         permissions: Override::parse(&r["permissions"]).unwrap_or_default(),
+                        name: s(r, "name"),
+                        colour: r["colour"].as_str().and_then(crate::format::hex_colour),
                     };
                     (id.clone(), role)
                 })
@@ -155,6 +186,7 @@ fn parse_categories(v: &Value) -> Vec<Category> {
         .into_iter()
         .flatten()
         .map(|c| Category {
+            title: c["title"].as_str().unwrap_or_default().to_string(),
             channels: string_list(&c["channels"]),
             default: Override::parse(&c["default_permissions"]),
             roles: Override::parse_map(&c["role_permissions"]),
@@ -220,6 +252,7 @@ fn parse_participant(v: &Value) -> Option<Participant> {
         joined_at: v["joined_at"].as_i64().unwrap_or(0),
         publishing: v["is_publishing"].as_bool().unwrap_or(false),
         receiving: v["is_receiving"].as_bool().unwrap_or(true),
+        sharing: v["screensharing"].as_bool().unwrap_or(false),
     })
 }
 
@@ -262,7 +295,7 @@ impl Model {
     pub fn permissions(&self, channel: &str) -> u64 {
         let Some(ch) = self.channels.get(channel) else { return 0 };
         match &ch.kind {
-            ChannelKind::Voice { server, .. } => {
+            ChannelKind::Voice { server, .. } | ChannelKind::Text { server } => {
                 let Some(sv) = self.servers.iter().find(|s| s.id == *server) else { return 0 };
                 let rules =
                     ServerRules { owner: &sv.owner, default: sv.default_permissions, roles: &sv.roles, categories: &sv.categories };
@@ -320,14 +353,51 @@ impl Model {
     /// The server a channel belongs to, if any.
     pub fn server_of(&self, channel: &str) -> Option<&Server> {
         match &self.channels.get(channel)?.kind {
-            ChannelKind::Voice { server, .. } => self.servers.iter().find(|s| s.id == *server),
+            ChannelKind::Voice { server, .. } | ChannelKind::Text { server } => self.servers.iter().find(|s| s.id == *server),
             _ => None,
         }
     }
 
+    /// The chat shown beside a call (proposal 0004): the text channel the
+    /// server's owner linked to the room, else the room's own messages; in a
+    /// DM or group call the conversation itself. The second value is true
+    /// when a linked channel is set but not readable for you (gone, another
+    /// server's, or hidden from you): the room's own messages are shown.
+    pub fn chat_for(&self, call: &str) -> Option<(String, bool)> {
+        let ch = self.channels.get(call)?;
+        match &ch.kind {
+            ChannelKind::Voice { server, .. } => {
+                let Some(linked) = &ch.chat else { return Some((call.to_string(), false)) };
+                let usable = matches!(
+                    self.channels.get(linked).map(|c| &c.kind),
+                    Some(ChannelKind::Text { server: s }) if s == server
+                ) && self.permissions(linked) & perms::VIEW_CHANNEL != 0;
+                Some(if usable { (linked.clone(), false) } else { (call.to_string(), true) })
+            }
+            ChannelKind::DirectMessage { .. } | ChannelKind::Group { .. } => Some((call.to_string(), false)),
+            ChannelKind::Text { .. } | ChannelKind::Other => None,
+        }
+    }
+
+    /// What you may do in a chat channel: (read its history, send to it)
+    pub fn chat_rights(&self, chat: &str) -> (bool, bool) {
+        let bits = self.permissions(chat);
+        let view = bits & perms::VIEW_CHANNEL != 0;
+        (view && bits & perms::READ_HISTORY != 0, view && bits & perms::SEND_MESSAGE != 0)
+    }
+
     fn add_user(&mut self, v: &Value) {
         if let Some(id) = v["_id"].as_str() {
-            self.users.insert(id.to_string(), User { name: user_name(v), avatar: file_id(&v["avatar"]) });
+            self.users.insert(
+                id.to_string(),
+                User {
+                    name: user_name(v),
+                    avatar: file_id(&v["avatar"]),
+                    official: v["official"].as_bool().unwrap_or(false),
+                    blocked: v["relationship"].as_str() == Some("Blocked"),
+                    bot: v["bot"].is_object(),
+                },
+            );
         }
     }
 
@@ -348,6 +418,12 @@ impl Model {
         self.channels.clear();
         self.voice.clear();
         self.members.clear();
+        self.emojis.clear();
+        for e in v["emojis"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(name)) = (e["_id"].as_str(), e["name"].as_str()) {
+                self.emojis.insert(id.to_string(), name.to_string());
+            }
+        }
         for u in v["users"].as_array().into_iter().flatten() {
             self.add_user(u);
             if u["_id"].as_str() == Some(self.me.as_str()) {
@@ -378,6 +454,16 @@ impl Model {
             "Ready" => {
                 self.ready(v);
                 Change::Refresh
+            }
+            "EmojiCreate" => {
+                if let (Some(id), Some(name)) = (v["_id"].as_str(), v["name"].as_str()) {
+                    self.emojis.insert(id.to_string(), name.to_string());
+                }
+                Change::None
+            }
+            "EmojiDelete" => {
+                self.emojis.remove(v["id"].as_str().unwrap_or_default());
+                Change::None
             }
             "Bulk" => {
                 let mut out = Change::None;
@@ -432,6 +518,9 @@ impl Model {
                     if let Some(b) = v["data"]["is_receiving"].as_bool() {
                         p.receiving = b;
                     }
+                    if let Some(b) = v["data"]["screensharing"].as_bool() {
+                        p.sharing = b;
+                    }
                 }
                 Change::Refresh
             }
@@ -477,6 +566,7 @@ impl Model {
                         r.locked = fresh.locked;
                         r.hidden = fresh.hidden;
                         r.stage = fresh.stage;
+                        ch.chat = voice_chat(&d["voice"]);
                     }
                     if let Some(o) = d["owner"].as_str() {
                         ch.owner = Some(o.to_string());
@@ -568,12 +658,21 @@ impl Model {
             "ServerRoleUpdate" => {
                 let id = s(v, "id");
                 if let Some(sv) = self.servers.iter_mut().find(|x| x.id == id) {
-                    let role = sv.roles.entry(s(v, "role_id")).or_insert(Role { rank: i64::MAX, permissions: Override::default() });
+                    let role = sv.roles.entry(s(v, "role_id")).or_insert(Role { rank: i64::MAX, permissions: Override::default(), name: String::new(), colour: None });
                     if let Some(o) = Override::parse(&v["data"]["permissions"]) {
                         role.permissions = o;
                     }
                     if let Some(rank) = v["data"]["rank"].as_i64() {
                         role.rank = rank;
+                    }
+                    if let Some(name) = v["data"]["name"].as_str() {
+                        role.name = name.to_string();
+                    }
+                    if let Some(colour) = v["data"]["colour"].as_str() {
+                        role.colour = crate::format::hex_colour(colour);
+                    }
+                    if v["clear"].as_array().is_some_and(|c| c.iter().any(|f| f == "Colour")) {
+                        role.colour = None;
                     }
                 }
                 Change::Refresh
@@ -660,6 +759,18 @@ impl Model {
                 }
                 Change::None
             }
+            // blocked or unblocked: their messages hide or show in the chat
+            // (`id` is you; `user` the other person, with the new relationship)
+            "UserRelationship" => {
+                let id = v["user"]["_id"].as_str().unwrap_or_default();
+                match self.users.get_mut(id) {
+                    Some(u) => {
+                        u.blocked = v["user"]["relationship"].as_str() == Some("Blocked");
+                        Change::Refresh
+                    }
+                    None => Change::None,
+                }
+            }
             _ => Change::None,
         }
     }
@@ -697,15 +808,21 @@ pub fn demo() -> Model {
                 {"_id": "u3", "username": "layla", "display_name": "ليلى"},
                 {"_id": "u4", "username": "karim", "display_name": "Karim"},
                 {"_id": "u5", "username": "nour", "display_name": "نور"},
-                {"_id": "u6", "username": "alex", "display_name": "Alex"}
+                {"_id": "u6", "username": "alex", "display_name": "Alex"},
+                {"_id": "b1", "username": "haris", "display_name": "Haris", "bot": {"owner": "u1"}}
             ],
             "servers": [
-                {"_id": "s1", "name": "سيرفر زرزور الرسمي", "owner": "u9", "default_permissions": 76477890560u64, "channels": ["t1", "v1", "v2", "v3", "v6"]},
+                {"_id": "s1", "name": "سيرفر زرزور الرسمي", "owner": "u9", "default_permissions": 76477890560u64, "channels": ["t1", "t2", "t3", "v1", "v2", "v3", "v6"],
+                    "categories": [{"id": "c1", "title": "Chat", "channels": ["t1", "t2", "t3"]}, {"id": "c2", "title": "Voice", "channels": ["v1", "v2", "v3", "v6"]}],
+                    "roles": {"r1": {"name": "Mods", "colour": "#55DCC8", "rank": 0, "permissions": {"a": 0, "d": 0}},
+                              "r2": {"name": "Streamers", "colour": "#F3B96B", "rank": 1, "permissions": {"a": 0, "d": 0}}}},
                 {"_id": "s2", "name": "Squad Night", "owner": "u9", "default_permissions": 76477890560u64, "channels": ["v4", "v5", "v7"]}
             ],
             "channels": [
                 {"_id": "t1", "channel_type": "TextChannel", "server": "s1", "name": "general"},
-                {"_id": "v1", "channel_type": "TextChannel", "server": "s1", "name": "ألعاب · غرفة 1", "voice": {}},
+                {"_id": "t2", "channel_type": "TextChannel", "server": "s1", "name": "clips"},
+                {"_id": "t3", "channel_type": "TextChannel", "server": "s1", "name": "looking-for-group"},
+                {"_id": "v1", "channel_type": "TextChannel", "server": "s1", "name": "ألعاب · غرفة 1", "voice": {"chat": "t1"}},
                 {"_id": "v2", "channel_type": "TextChannel", "server": "s1", "name": "سهرة", "voice": {"max_users": 2}},
                 {"_id": "v3", "channel_type": "TextChannel", "server": "s1", "name": "Create a room", "voice": {"maker": true}},
                 {"_id": "v4", "channel_type": "TextChannel", "server": "s2", "name": "Lobby", "voice": {}},
@@ -771,7 +888,7 @@ mod tests {
         let m = model();
         assert_eq!(m.servers[0].channels, vec!["t", "v2", "v1"]);
         assert_eq!(m.channels["v2"].kind, ChannelKind::Voice { server: "s1".into(), maker: true });
-        assert_eq!(m.channels["t"].kind, ChannelKind::Other);
+        assert_eq!(m.channels["t"].kind, ChannelKind::Text { server: "s1".into() });
         assert_eq!(m.voice["v1"].len(), 1);
         assert_eq!(m.call_name(&m.channels["dm"]), "Sam");
     }
@@ -783,6 +900,12 @@ mod tests {
         assert_eq!(m.voice["v1"].len(), 2);
         m.apply(&json!({"type": "UserVoiceStateUpdate", "id": "me", "channel_id": "v1", "data": {"is_publishing": true}}), Some("v1"));
         assert!(m.voice["v1"][1].publishing);
+        // a screen share starts and stops (the LIVE badge)
+        assert!(!m.voice["v1"][1].sharing);
+        m.apply(&json!({"type": "UserVoiceStateUpdate", "id": "me", "channel_id": "v1", "data": {"screensharing": true}}), Some("v1"));
+        assert!(m.voice["v1"][1].sharing && m.voice["v1"][1].publishing);
+        m.apply(&json!({"type": "UserVoiceStateUpdate", "id": "me", "channel_id": "v1", "data": {"screensharing": false}}), Some("v1"));
+        assert!(!m.voice["v1"][1].sharing);
         m.apply(&json!({"type": "VoiceChannelMove", "user": "a", "from": "v1", "to": "v2", "state": {"id": "a", "joined_at": 4}}), Some("v1"));
         assert_eq!(m.voice["v2"].len(), 1);
         let c = m.apply(&json!({"type": "VoiceChannelLeave", "id": "v1", "user": "me"}), Some("v1"));
@@ -876,5 +999,44 @@ mod tests {
         assert_eq!(m.access("stage"), Access::Open);
         // the limit does not hold for those who may move people
         assert_eq!(m.access("full"), Access::Open);
+    }
+
+    #[test]
+    fn the_owner_picks_the_rooms_chat() {
+        let mut m = rooms();
+        m.apply(&json!({"type": "ChannelCreate", "_id": "ids", "channel_type": "TextChannel", "server": "s1", "name": "game-ids"}), None);
+        m.apply(&json!({"type": "ChannelCreate", "_id": "secret", "channel_type": "TextChannel", "server": "s1", "name": "staff-only",
+            "default_permissions": {"a": 0, "d": 1048576}}), None);
+        m.apply(&json!({"type": "ChannelCreate", "_id": "far", "channel_type": "TextChannel", "server": "s2", "name": "elsewhere"}), None);
+        m.apply(&json!({"type": "ChannelCreate", "_id": "dm", "channel_type": "DirectMessage", "recipients": ["me", "other"]}), None);
+        // no link: the room's own messages
+        assert_eq!(m.chat_for("open"), Some(("open".into(), false)));
+        // the owner links #game-ids
+        m.apply(&json!({"type": "ChannelUpdate", "id": "open", "data": {"voice": {"chat": "ids"}}, "clear": []}), None);
+        assert_eq!(m.channels["open"].chat.as_deref(), Some("ids"));
+        assert_eq!(m.chat_for("open"), Some(("ids".into(), false)));
+        assert_eq!(m.chat_rights("ids"), (true, true));
+        // a link you may not see, one in another server, one that is gone: back to the room, and say so
+        for target in ["secret", "far", "gone", "open"] {
+            m.apply(&json!({"type": "ChannelUpdate", "id": "open", "data": {"voice": {"chat": target}}, "clear": []}), None);
+            assert_eq!(m.chat_for("open"), Some(("open".into(), true)), "{target}");
+        }
+        assert_eq!(m.chat_rights("secret"), (false, false));
+        // cleared again
+        m.apply(&json!({"type": "ChannelUpdate", "id": "open", "data": {"voice": {"chat": ""}}, "clear": []}), None);
+        assert_eq!(m.chat_for("open"), Some(("open".into(), false)));
+        // DM calls chat in the DM; a text channel is no call
+        assert_eq!(m.chat_for("dm"), Some(("dm".into(), false)));
+        assert_eq!(m.chat_for("ids"), None);
+    }
+
+    #[test]
+    fn blocking_someone_is_followed() {
+        let mut m = model();
+        assert!(!m.users["a"].blocked);
+        m.apply(&json!({"type": "UserRelationship", "id": "me", "user": {"_id": "a", "username": "sam", "relationship": "Blocked"}}), None);
+        assert!(m.users["a"].blocked);
+        m.apply(&json!({"type": "UserRelationship", "id": "me", "user": {"_id": "a", "username": "sam", "relationship": "None"}}), None);
+        assert!(!m.users["a"].blocked);
     }
 }

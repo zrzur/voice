@@ -9,10 +9,18 @@
 mod api;
 mod audio;
 mod autostart;
+mod chat;
+mod chat_page;
+mod commands;
+mod components;
+mod dock;
+mod format;
 mod gateway;
 mod memory;
 mod perms;
+mod privacy;
 mod reopen;
+mod screen;
 mod model;
 mod overlay;
 mod pictures;
@@ -23,17 +31,18 @@ mod voice;
 mod zrzur_app;
 
 use api::{Api, LoginResult, ServerConfig, Session};
+use chat_page::ChatCmd;
 use gateway::GatewayEvent;
 use model::{Change, ChannelKind, Model};
 use settings::Settings;
 use slint::{Color, ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use voice::{Call, CallEvent, Devices};
-use zrzur_hotkey::Input;
+use zrzur_hotkey::{Combo, Input};
 
 slint::include_modules!();
 
@@ -59,9 +68,11 @@ enum Cmd {
     User(serde_json::Value),
     Join(String),
     Rejoin(String),
-    Joined(String, anyhow::Result<Call>),
+    /// A join finished: (the join's number, channel, the call)
+    Joined(u64, String, anyhow::Result<Call>),
     Leave,
-    CallEvent(CallEvent),
+    /// Something happened in the call with this join number
+    CallEvent(u64, CallEvent),
     ToggleMute,
     ToggleDeafen,
     ToggleServer(String),
@@ -73,6 +84,8 @@ enum Cmd {
     OpenSettings,
     CloseSettings,
     PickInput(usize),
+    /// The window was resized (logical pixels): kept for the next start
+    WindowSize(f32, f32),
     PickOutput(usize),
     Option(String, bool),
     /// The overlay's corner or size
@@ -87,11 +100,30 @@ enum Cmd {
     /// Settings: hear yourself, play a test sound
     HearMyself(bool),
     TestSound,
-    BindPtt,
-    Bound(Input),
+    /// Choose the key for "ptt", "mute", "deafen" or "overlay"
+    Bind(String),
+    Bound(Combo),
+    /// The overlay key: show or hide the overlay
+    ToggleOverlay,
+    /// Share your screen in the call, or stop
+    ToggleShare,
+    /// A share started (or could not): (the call's join number, the share)
+    ShareStarted(u64, anyhow::Result<screen::Share>),
     PttHeld(bool),
     Tick,
     ClearError(u64),
+    /// The chat of the call (see chat_page.rs)
+    Chat(chat_page::ChatCmd),
+    /// The chat key: the window out on the chat, or away again
+    ChatKey,
+    /// The side button's handle was dragged to here along its edge
+    DockPlace(f32),
+    /// The window slid out from the side button
+    DockOut,
+    /// Show only this server in the list (again: all of them)
+    FocusServer(String),
+    /// Write the settings file (a moment after the last change)
+    SaveSettings,
     Quit,
 }
 
@@ -117,10 +149,22 @@ struct View {
     call_state: String,
     people: Vec<Person>,
     rows: Vec<Row>,
+    /// Your screen in the call ("1080p 60"), or one starting
+    sharing_me: bool,
+    share_busy: bool,
+    share_label: String,
+    /// The server you are inside (its heading); an empty id on the list of servers
+    server: Row,
     muted: bool,
     deafened: bool,
     ptt: bool,
     ptt_label: String,
+    mute_label: String,
+    deafen_label: String,
+    overlay_label: String,
+    chat_label: String,
+    dock: dock::DockState,
+    binding_for: String,
     ptt_held: bool,
     can_speak: bool,
     can_hear: bool,
@@ -134,7 +178,81 @@ struct View {
     mic_level: f32,
     hearing_myself: bool,
     voice_passing: bool,
+    chat: chat_page::ChatView,
 }
+
+/// Tries to go back into a call after the connection dropped
+const MAX_REJOINS: u32 = 8;
+/// The longest a join may take before it counts as failed
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest closing a call may hold up quitting
+const QUIT_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A call closing in the background is given up after this
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Settings are written this long after the last change (a slider sends
+/// many changes while it moves)
+const SAVE_DELAY: Duration = Duration::from_millis(600);
+
+/// The keys that work anywhere, inside games too
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Keys {
+    ptt: Option<Combo>,
+    mute: Option<Combo>,
+    deafen: Option<Combo>,
+    overlay: Option<Combo>,
+    chat: Option<Combo>,
+    share: Option<Combo>,
+}
+
+impl Keys {
+    fn from_settings(s: &Settings) -> Self {
+        Self {
+            ptt: Combo::from_code(&s.ptt_key),
+            mute: Combo::from_code(&s.mute_key),
+            deafen: Combo::from_code(&s.deafen_key),
+            overlay: Combo::from_code(&s.overlay_key),
+            chat: Combo::from_code(&s.chat_key),
+            share: Combo::from_code(&s.share_key),
+        }
+    }
+
+    fn any_shortcut(&self) -> bool {
+        self.shortcuts().iter().any(|(c, _)| c.is_some())
+    }
+
+    /// A game controller button is in one of them: the controller is read
+    fn uses_pad(&self) -> bool {
+        self.ptt.into_iter().chain(self.shortcuts().into_iter().filter_map(|(c, _)| c)).any(|c| c.uses_pad())
+    }
+
+    /// A mouse button is in one of them: the mouse is hooked
+    fn uses_mouse(&self) -> bool {
+        self.ptt
+            .into_iter()
+            .chain(self.shortcuts().into_iter().filter_map(|(c, _)| c))
+            .any(|c| c.inputs().any(|i| matches!(i, Input::Mouse(_))))
+    }
+
+    /// The keys that do something once when pressed, and what
+    fn shortcuts(&self) -> [Shortcut; 5] {
+        [
+            (self.mute, || Cmd::ToggleMute),
+            (self.deafen, || Cmd::ToggleDeafen),
+            (self.overlay, || Cmd::ToggleOverlay),
+            (self.chat, || Cmd::ChatKey),
+            (self.share, || Cmd::ToggleShare),
+        ]
+    }
+}
+
+/// The key that cancels choosing a key (and clears the one chosen)
+#[cfg(target_os = "macos")]
+const CANCEL_KEY: Input = Input::Key(53);
+#[cfg(not(target_os = "macos"))]
+const CANCEL_KEY: Input = Input::Key(0x1B);
+
+/// A shortcut and the command it sends
+type Shortcut = (Option<Combo>, fn() -> Cmd);
 
 const PALETTE: [(u8, u8, u8); 8] = [
     (0xE0, 0x19, 0x5F),
@@ -167,6 +285,8 @@ struct Controller {
     settings: Settings,
     shared: Arc<audio::Shared>,
     gateway: Option<tokio::task::JoinHandle<()>>,
+    /// Frames for the events socket (typing)
+    gateway_send: Option<mpsc::UnboundedSender<serde_json::Value>>,
     online: bool,
     page: &'static str,
     busy: bool,
@@ -176,10 +296,23 @@ struct Controller {
     mfa_methods: Vec<String>,
     /// The call we are in, and the channel we are joining or in
     call: Option<Call>,
+    /// Your screen in the call, and a share on its way
+    share: Option<screen::Share>,
+    share_busy: bool,
+    demo_sharing: bool,
     call_channel: Option<String>,
     call_state: String,
     leaving_on_purpose: bool,
+    /// Counts joins and leaves: a finished join or a call event that carries
+    /// an older number belongs to a call already left, and is ignored (the
+    /// "left" of the old room must not end the new one)
+    call_number: u64,
     speakers: HashSet<String>,
+    /// People heard in the call, and whether their voice is playing now:
+    /// the speaking rings, without the voice server's delay
+    voices: HashMap<String, bool>,
+    /// People sharing a screen in our call (from the call itself)
+    sharing: HashSet<String>,
     muted: bool,
     deafened: bool,
     ptt_held: bool,
@@ -187,7 +320,9 @@ struct Controller {
     can_hear: bool,
     ptt_allowed: bool,
     binding: Arc<AtomicBool>,
-    ptt_key: Arc<parking_lot::Mutex<Option<Input>>>,
+    /// Which action the next key press is for, while `binding`
+    binding_for: String,
+    keys: Arc<parking_lot::Mutex<Keys>>,
     fetching: HashSet<String>,
     voice_levels: Vec<(u32, u64)>,
     /// Device names, read when Settings opens (not on every refresh)
@@ -211,6 +346,28 @@ struct Controller {
     handoff_number: Arc<std::sync::atomic::AtomicU64>,
     /// "Continue with Zrzur" already started by itself once
     handoff_tried: bool,
+    /// A settings write is waiting (see SAVE_DELAY)
+    save_pending: bool,
+    /// The device problems already told (audio::MIC_DOWN, SPEAKERS_DOWN)
+    device_trouble: u8,
+    /// The chat of the call (see chat.rs) and its page (chat_page.rs)
+    chat: Option<chat::Chat>,
+    chat_page: chat_page::State,
+    /// Keys of the message pictures asked for (let go with the page)
+    chat_media: parking_lot::Mutex<HashSet<String>>,
+    /// Sample data, no account (ZRZUR_DEMO): no requests to the server
+    demo: bool,
+}
+
+/// A call ends: its sound stops at once, the room is closed in the
+/// background, so a slow or dead network never holds up the app.
+fn close_call(mut call: Call) {
+    call.stop_audio();
+    tokio::spawn(async move {
+        if tokio::time::timeout(LEAVE_TIMEOUT, call.leave()).await.is_err() {
+            log::warn!("leaving the call took too long; dropped");
+        }
+    });
 }
 
 thread_local! {
@@ -219,13 +376,25 @@ thread_local! {
 }
 
 fn set_picture(slot: i32, buf: slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
+    set_image(slot, slint::Image::from_rgba8(buf));
+}
+
+fn set_image(slot: i32, image: slint::Image) {
     PICTURES.with(|list| {
         let slot = slot as usize;
         while list.row_count() <= slot {
             list.push(slint::Image::default());
         }
-        list.set_row_data(slot, slint::Image::from_rgba8(buf));
+        list.set_row_data(slot, image);
     });
+}
+
+/// The first place in the window's picture list no picture holds (places
+/// of pictures let go are used again: the list never grows past what is
+/// shown, and two pictures never share one)
+pub(crate) fn free_slot(pics: &std::collections::HashMap<String, i32>) -> i32 {
+    let used: std::collections::HashSet<i32> = pics.values().copied().collect();
+    (0..).find(|i| !used.contains(i)).unwrap_or(0)
 }
 
 impl Controller {
@@ -236,7 +405,7 @@ impl Controller {
         if let Some(&slot) = pics.get(&key) {
             return slot;
         }
-        let slot = pics.len() as i32;
+        let slot = crate::free_slot(&pics);
         pics.insert(key, slot);
         let api = self.api.clone();
         tokio::spawn(async move {
@@ -256,26 +425,68 @@ impl Controller {
     }
 
     fn user_pic(&self, id: &str) -> i32 {
-        let (Some(cfg), Some(user)) = (&self.config, self.model.users.get(id)) else { return -1 };
+        let Some(user) = self.model.users.get(id) else { return -1 };
+        if user.avatar.is_none() && !user.official {
+            // Zrzur's own face for this account, as in the web and phone
+            // apps (the server's default picture is the old one)
+            return self.default_pic(pictures::default_avatar_index(id));
+        }
+        let Some(cfg) = &self.config else { return -1 };
         let (key, url) = match &user.avatar {
-            Some(f) => (format!("avatars/{f}"), format!("{}/avatars/{f}", cfg.files)),
-            None => (format!("default/{id}"), format!("{}/users/{id}/default_avatar", api::API_URL)),
+            // the small preview (96 px): the window shows 40 at most
+            Some(f) => (format!("avatars/{f}"), format!("{}/avatars/{f}?size=small", cfg.files)),
+            // official accounts: the logo, from the server (as the web app)
+            None => (format!("default/{id}"), format!("{}/users/{id}/default_avatar?v=2", api::API_URL)),
         };
         self.picture(key, url, pictures::Shape::Circle)
     }
 
+    /// The place of the default picture `index` in the window's list (made
+    /// once, shared by everyone who has it)
+    fn default_pic(&self, index: usize) -> i32 {
+        let mut pics = self.pics.lock();
+        let key = format!("zrzur-default/{index}");
+        if let Some(&slot) = pics.get(&key) {
+            return slot;
+        }
+        let slot = crate::free_slot(&pics);
+        pics.insert(key, slot);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(image) = pictures::default_avatar(index) {
+                set_image(slot, image);
+            }
+        });
+        slot
+    }
+
     fn server_pic(&self, server: &model::Server) -> i32 {
         let (Some(cfg), Some(f)) = (&self.config, &server.icon) else { return -1 };
-        self.picture(format!("icons/{f}"), format!("{}/icons/{f}", cfg.files), pictures::Shape::Rounded)
+        self.picture(format!("icons/{f}"), format!("{}/icons/{f}?size=small", cfg.files), pictures::Shape::Rounded)
     }
 
     fn view(&self) -> View {
         let m = &self.model;
         let in_call = self.call_channel.is_some();
         let local_speaking = self.call.is_some() && self.shared.speaking.load(Ordering::Relaxed);
+        // others: their voice as it plays here; the voice server's list only
+        // for someone not heard here (speakers down, not subscribed yet)
+        let heard_here = self.device_trouble & audio::SPEAKERS_DOWN == 0;
         let speaking = |id: &str, ch: &str| {
             self.call_channel.as_deref() == Some(ch)
-                && (self.speakers.contains(id) || (id == m.me && local_speaking))
+                && if id == m.me {
+                    local_speaking
+                } else {
+                    match self.voices.get(id) {
+                        Some(on) if heard_here => *on,
+                        _ => self.speakers.contains(id),
+                    }
+                }
+        };
+
+        // sharing a screen: as the server says, or as seen in our call (sooner)
+        let me_sharing = self.share.is_some() || self.demo_sharing;
+        let live = |p: &model::Participant| {
+            p.sharing || (self.call.is_some() && self.sharing.contains(&p.id)) || (p.id == m.me && me_sharing)
         };
 
         let mut people = Vec::new();
@@ -287,12 +498,12 @@ impl Controller {
                     ChannelKind::Voice { .. } => m.server_of(ch).map(|s| s.name.clone()).unwrap_or_default(),
                     ChannelKind::DirectMessage { .. } => "Direct call".into(),
                     ChannelKind::Group { .. } => "Group call".into(),
-                    ChannelKind::Other => String::new(),
+                    ChannelKind::Text { .. } | ChannelKind::Other => String::new(),
                 };
             }
             let mut list: Vec<_> = m.voice.get(ch).cloned().unwrap_or_default();
             if self.call.is_some() && !list.iter().any(|p| p.id == m.me) {
-                list.push(model::Participant { id: m.me.clone(), joined_at: i64::MAX, publishing: true, receiving: true });
+                list.push(model::Participant { id: m.me.clone(), joined_at: i64::MAX, publishing: true, receiving: true, sharing: false });
             }
             for p in list {
                 let me = p.id == m.me;
@@ -309,6 +520,7 @@ impl Controller {
                     me,
                     volume: self.settings.volume(&p.id),
                     silenced: !me && self.settings.silenced.contains(&p.id),
+                    live: live(&p),
                 });
             }
         }
@@ -331,6 +543,7 @@ impl Controller {
                     muted: if me && self.call.is_some() { self.muted || self.deafened } else { !p.publishing },
                     deafened: if me && self.call.is_some() { self.deafened } else { !p.receiving },
                     maker: false,
+                    live: live(p),
                     ..Default::default()
                 });
             }
@@ -373,64 +586,95 @@ impl Controller {
                 }
             }
         }
-        let mut first_server = true;
-        for s in &m.servers {
-            let voice: Vec<_> = s
-                .channels
-                .iter()
-                .filter_map(|id| m.channels.get(id))
-                .filter(|c| matches!(c.kind, ChannelKind::Voice { .. }))
-                .collect();
-            if voice.is_empty() {
-                continue;
-            }
-            if first_server {
-                rows.push(Row { kind: 3, name: "SERVERS".into(), pic: -1, ..Default::default() });
-                first_server = false;
-            }
-            let collapsed = self.settings.collapsed.contains(&s.id);
+        // inside one server (as in the Zrzur app): its channels under their
+        // categories; otherwise the list of servers, each a door into it
+        let inside = m.servers.iter().find(|s| s.id == self.settings.only_server);
+        let mut server_head = Row::default();
+        let room_rows = |c: &model::Channel, rows: &mut Vec<Row>| {
+            let maker = matches!(c.kind, ChannelKind::Voice { maker: true, .. });
+            let active = self.call_channel.as_deref() == Some(c.id.as_str());
+            // the room you are in stays open to you whatever changes
+            let access = if active { model::Access::Open } else { m.access(&c.id) };
+            let limit = c.rules.max_users.map(|max| format!("{}/{}", count(&c.id), max)).unwrap_or_default();
             rows.push(Row {
+                kind: 1,
+                id: c.id.clone().into(),
+                name: c.name.clone().into(),
+                count: count(&c.id),
+                active,
+                maker,
+                pic: -1,
+                locked: matches!(access, model::Access::Closed(_)),
+                full: access == model::Access::Full,
+                listen: access == model::Access::ListenOnly || (active && !self.can_speak),
+                limit: limit.into(),
+                ..Default::default()
+            });
+            // the call card already lists the room you are in
+            if !active {
+                person_rows(&c.id, rows);
+            }
+        };
+        if let Some(s) = inside {
+            let voice_total: i32 = s.channels.iter().map(|c| count(c)).sum();
+            server_head = Row {
                 kind: 0,
                 id: s.id.clone().into(),
                 initial: initial(&s.name),
                 name: s.name.clone().into(),
                 color: tint(&s.id),
                 pic: self.server_pic(s),
-                count: voice.iter().map(|c| count(&c.id)).sum(),
-                collapsed,
+                count: voice_total,
                 ..Default::default()
-            });
-            if collapsed {
-                continue;
+            };
+            // its voice rooms only, in the server's order (rooms in no
+            // category first); each room has its own chat inside
+            let in_category: std::collections::HashSet<&str> =
+                s.categories.iter().flat_map(|c| c.channels.iter().map(String::as_str)).collect();
+            let order = s
+                .channels
+                .iter()
+                .filter(|id| !in_category.contains(id.as_str()))
+                .chain(s.categories.iter().flat_map(|c| c.channels.iter()));
+            for id in order {
+                if let Some(c) = m.channels.get(id).filter(|c| matches!(c.kind, ChannelKind::Voice { .. })) {
+                    room_rows(c, &mut rows);
+                }
             }
-            for c in voice {
-                let maker = matches!(c.kind, ChannelKind::Voice { maker: true, .. });
-                let active = self.call_channel.as_deref() == Some(c.id.as_str());
-                // the room you are in stays open to you whatever changes
-                let access = if active { model::Access::Open } else { m.access(&c.id) };
-                let limit = c.rules.max_users.map(|max| format!("{}/{}", count(&c.id), max)).unwrap_or_default();
+        } else {
+            let mut first_server = true;
+            // servers without a voice room are left out
+            let has_voice = |s: &model::Server| {
+                s.channels.iter().any(|id| matches!(m.channels.get(id).map(|c| &c.kind), Some(ChannelKind::Voice { .. })))
+            };
+            for s in m.servers.iter().filter(|s| has_voice(s)) {
+                if first_server {
+                    rows.push(Row { kind: 3, name: "SERVERS".into(), pic: -1, ..Default::default() });
+                    first_server = false;
+                }
+                // a call going on in it shows beside its name
+                let live_here = s.channels.iter().any(|c| self.call_channel.as_deref() == Some(c.as_str()));
                 rows.push(Row {
-                    kind: 1,
-                    id: c.id.clone().into(),
-                    name: c.name.clone().into(),
-                    count: count(&c.id),
-                    active,
-                    maker,
-                    pic: -1,
-                    locked: matches!(access, model::Access::Closed(_)),
-                    full: access == model::Access::Full,
-                    listen: access == model::Access::ListenOnly || (active && !self.can_speak),
-                    limit: limit.into(),
+                    kind: 0,
+                    id: s.id.clone().into(),
+                    initial: initial(&s.name),
+                    name: s.name.clone().into(),
+                    color: tint(&s.id),
+                    pic: self.server_pic(s),
+                    count: s.channels.iter().map(|c| count(c)).sum(),
+                    active: live_here,
                     ..Default::default()
                 });
-                // the call card already lists the room you are in
-                if self.call_channel.as_deref() != Some(c.id.as_str()) {
-                    person_rows(&c.id, &mut rows);
-                }
             }
         }
 
-        let key = Input::from_code(&self.settings.ptt_key);
+        if in_call {
+            rows.clear();
+            server_head = Row::default();
+        }
+
+        let keys = Keys::from_settings(&self.settings);
+        let label = |k: Option<Combo>| k.map(|k| k.label()).unwrap_or_default();
         let (inputs, outputs) = (&self.inputs, &self.outputs);
         let index = |list: &[String], name: &str| {
             list.iter().position(|n| n == name).map(|i| i as i32 + 1).unwrap_or(0)
@@ -458,10 +702,28 @@ impl Controller {
             call_state: self.call_state.clone(),
             people,
             rows,
+            server: server_head,
+            sharing_me: self.share.is_some() || self.demo_sharing,
+            share_busy: self.share_busy,
+            share_label: self.share.as_ref().map(|s| s.limit.label()).unwrap_or_else(|| if self.demo_sharing { "1080p 60".into() } else { String::new() }),
             muted: self.muted,
             deafened: self.deafened,
             ptt: self.settings.push_to_talk,
-            ptt_label: key.map(|k| k.label()).unwrap_or_default(),
+            ptt_label: label(keys.ptt),
+            mute_label: label(keys.mute),
+            deafen_label: label(keys.deafen),
+            overlay_label: label(keys.overlay),
+            chat_label: label(keys.chat),
+            dock: dock::DockState {
+                on: self.settings.dock,
+                side: self.settings.dock_side,
+                place: self.settings.dock_place,
+                unread: self.chat.as_ref().map(|c| c.unread.min(999) as i32).unwrap_or(0),
+                in_call: in_call,
+                talking: self.call.is_some() && self.voices.values().any(|on| *on),
+                autotuck: self.settings.dock_autotuck,
+            },
+            binding_for: self.binding_for.clone(),
             ptt_held: self.ptt_held,
             can_speak: self.can_speak,
             can_hear: self.can_hear,
@@ -477,6 +739,7 @@ impl Controller {
             hearing_myself: self.hearing_myself,
             // what goes out has a voice in it (after isolation and the gate)
             voice_passing: self.shared.speaking.load(Ordering::Relaxed),
+            chat: self.chat_view(),
         }
     }
 
@@ -523,7 +786,7 @@ impl Controller {
         self.shared.rnnoise.store(strong, Ordering::Relaxed);
         self.shared.gate.store(strong, Ordering::Relaxed);
         let ai = self.settings.isolation >= 3 && !self.settings.high_quality;
-        self.shared.deep.store(ai, Ordering::Relaxed);
+        self.shared.set_ai(ai);
         if ai && (self.call.is_some() || self.mic_test.is_some()) {
             self.shared.load_deep();
         }
@@ -536,6 +799,8 @@ impl Controller {
         self.page = "main";
         self.error.clear();
         let (tx, api) = (self.tx.clone(), self.api.clone());
+        let (send_tx, send_rx) = mpsc::unbounded_channel();
+        self.gateway_send = Some(send_tx);
         let task = tokio::spawn(async move {
             // the socket address comes from the server's config
             let mut wait = 1;
@@ -555,7 +820,7 @@ impl Controller {
                 let _ = tx.send(Cmd::VoiceLevels(levels));
             }
             let (gtx, mut grx) = mpsc::unbounded_channel();
-            let socket = tokio::spawn(gateway::run(ws, session.token, gtx));
+            let socket = tokio::spawn(gateway::run(ws, session.token, gtx, send_rx));
             while let Some(e) = grx.recv().await {
                 if tx.send(Cmd::Gateway(e)).is_err() {
                     break;
@@ -577,6 +842,7 @@ impl Controller {
         if let Some(g) = self.gateway.take() {
             g.abort();
         }
+        self.gateway_send = None;
         self.session = None;
         self.api = self.api.with_token(None);
         self.model = Model::default();
@@ -586,12 +852,16 @@ impl Controller {
 
     async fn leave_call(&mut self) {
         self.leaving_on_purpose = true;
+        self.end_share();
+        self.call_number += 1;
         if let Some(call) = self.call.take() {
-            call.leave().await;
+            close_call(call);
         }
         self.call_channel = None;
         self.call_state.clear();
         self.speakers.clear();
+        self.voices.clear();
+        self.sharing.clear();
         self.ptt_held = false;
         self.can_speak = true;
         self.can_hear = true;
@@ -621,14 +891,14 @@ impl Controller {
     }
 
     fn sync_ticker(&mut self) {
-        // a 10 Hz tick only while in a call or in settings (speaking ring,
+        // a 20 Hz tick only while in a call or in settings (speaking rings,
         // mic meter); nothing wakes the app when idle
         let want = self.call.is_some() || self.page == "settings";
         self.tick_on.store(want, Ordering::Relaxed);
         if want && !self.ticking.swap(true, Ordering::Relaxed) {
             let (tx, on, ticking) = (self.tx.clone(), self.tick_on.clone(), self.ticking.clone());
             tokio::spawn(async move {
-                let mut t = tokio::time::interval(Duration::from_millis(100));
+                let mut t = tokio::time::interval(Duration::from_millis(50));
                 loop {
                     t.tick().await;
                     if !on.load(Ordering::Relaxed) || tx.send(Cmd::Tick).is_err() {
@@ -659,6 +929,8 @@ impl Controller {
         self.can_speak = self.model.access(&channel) != model::Access::ListenOnly;
         self.can_hear = true;
         self.leaving_on_purpose = false;
+        self.call_number += 1;
+        let number = self.call_number;
         self.apply_processing();
         self.sync_audio_flags();
         let quality = self.quality(&channel);
@@ -687,21 +959,24 @@ impl Controller {
                 let fwd = tx.clone();
                 tokio::spawn(async move {
                     while let Some(e) = erx.recv().await {
-                        if fwd.send(Cmd::CallEvent(e)).is_err() {
+                        if fwd.send(Cmd::CallEvent(number, e)).is_err() {
                             break;
                         }
                     }
                 });
-                let call = Call::connect(channel.clone(), &url, &token, shared, devices, volumes, quality, etx).await?;
+                let connecting = Call::connect(channel.clone(), &url, &token, shared, devices, volumes, quality, etx);
+                let call = tokio::time::timeout(JOIN_TIMEOUT, connecting)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("The voice server did not answer. Try again."))??;
                 Ok((channel, call))
             }
             .await;
             match result {
                 Ok((ch, call)) => {
-                    let _ = tx.send(Cmd::Joined(ch, Ok(call)));
+                    let _ = tx.send(Cmd::Joined(number, ch, Ok(call)));
                 }
                 Err(e) => {
-                    let _ = tx.send(Cmd::Joined(String::new(), Err(e)));
+                    let _ = tx.send(Cmd::Joined(number, String::new(), Err(e)));
                 }
             }
         });
@@ -717,7 +992,7 @@ impl Controller {
             .map(|(_, b)| *b)
             .unwrap_or(64_000);
         let music = self.settings.high_quality;
-        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice }, music }
+        voice::Quality { bitrate: if music { voice.max(128_000) } else { voice } }
     }
 
     /// Music mode turns every voice treatment off (they damage music).
@@ -747,6 +1022,20 @@ impl Controller {
         });
     }
 
+    /// Take your screen out of the call
+    fn end_share(&mut self) {
+        self.share_busy = false;
+        self.demo_sharing = false;
+        let Some(share) = self.share.take() else { return };
+        match &self.call {
+            Some(call) => {
+                let room = call.room();
+                tokio::spawn(async move { share.end(&room).await });
+            }
+            None => drop(share),
+        }
+    }
+
     fn apply_mute(&self) {
         if let Some(call) = &self.call {
             call.set_muted(self.muted || self.deafened);
@@ -756,7 +1045,16 @@ impl Controller {
     }
 
     fn fetch_unknown_users(&mut self) {
-        for id in self.model.unknown_users() {
+        let ids = self.model.unknown_users();
+        self.fetch_users(ids);
+        self.fetch_chat_authors();
+    }
+
+    fn fetch_users(&mut self, ids: Vec<String>) {
+        if self.demo {
+            return;
+        }
+        for id in ids {
             if !self.fetching.insert(id.clone()) {
                 continue;
             }
@@ -769,25 +1067,62 @@ impl Controller {
         }
     }
 
-    fn start_ptt(&mut self) {
-        if !self.settings.push_to_talk {
+    /// Listen to the keyboard and mouse anywhere only while something needs
+    /// it (push to talk, a shortcut, choosing a key): otherwise no hook runs.
+    fn start_keys(&mut self) {
+        let keys = *self.keys.lock();
+        let needed = self.settings.push_to_talk || keys.any_shortcut() || self.binding.load(Ordering::Relaxed);
+        if !needed {
             zrzur_hotkey::stop();
             return;
         }
-        let (tx, key, binding) = (self.tx.clone(), self.ptt_key.clone(), self.binding.clone());
+        let binding_now = self.binding.load(Ordering::Relaxed);
+        // controllers are read only while a shortcut uses one (or one is chosen)
+        zrzur_hotkey::gamepad(binding_now || keys.uses_pad());
+        // the mouse is hooked only while a shortcut uses one of its buttons
+        zrzur_hotkey::mouse(binding_now || keys.uses_mouse());
+        let (tx, keys, binding) = (self.tx.clone(), self.keys.clone(), self.binding.clone());
         let shared = self.shared.clone();
+        // what is held now, and what was pressed while choosing a shortcut
+        let held: Arc<parking_lot::Mutex<HashSet<Input>>> = Arc::default();
+        let picked: Arc<parking_lot::Mutex<Vec<Input>>> = Arc::default();
         let result = zrzur_hotkey::listen(move |input, down| {
+            let mut held = held.lock();
+            let fresh = if down { held.insert(input) } else { held.remove(&input) };
             if binding.load(Ordering::Relaxed) {
+                // choosing: everything pressed together until the first
+                // release is the shortcut (one, two or three of them)
+                let mut picked = picked.lock();
                 if down {
+                    if !picked.contains(&input) {
+                        picked.push(input);
+                    }
+                } else if let Some(combo) = Combo::from_inputs(&picked) {
+                    picked.clear();
                     binding.store(false, Ordering::Relaxed);
-                    let _ = tx.send(Cmd::Bound(input));
+                    let _ = tx.send(Cmd::Bound(combo));
                 }
                 return;
             }
-            if *key.lock() == Some(input) {
-                // the audio thread reads this at once; the UI hears later
-                shared.ptt_open.store(down, Ordering::Relaxed);
-                let _ = tx.send(Cmd::PttHeld(down));
+            let keys = *keys.lock();
+            // push to talk: open while all of its keys are held
+            if let Some(ptt) = keys.ptt.filter(|c| c.uses(input)) {
+                if shared.ptt_mode.load(Ordering::Relaxed) {
+                    let open = ptt.held(&held);
+                    if shared.ptt_open.swap(open, Ordering::Relaxed) != open {
+                        // the audio thread reads it at once; the UI hears later
+                        let _ = tx.send(Cmd::PttHeld(open));
+                    }
+                }
+            }
+            // shortcuts act once, when the last of their keys goes down
+            // (held keys do not repeat)
+            if down && fresh {
+                for (combo, cmd) in keys.shortcuts() {
+                    if combo.is_some_and(|c| c.uses(input) && c.held(&held)) {
+                        let _ = tx.send(cmd());
+                    }
+                }
             }
         });
         self.ptt_allowed = result.is_ok() && zrzur_hotkey::allowed();
@@ -945,7 +1280,13 @@ impl Controller {
             Cmd::SignOut => self.sign_out(true).await,
             Cmd::Config(c) => self.config = Some(c),
             Cmd::VoiceLevels(l) => self.voice_levels = l,
-            Cmd::Gateway(GatewayEvent::Online) => self.online = true,
+            Cmd::Gateway(GatewayEvent::Online) => {
+                self.online = true;
+                // messages may have come while the connection was down
+                if self.chat.as_ref().is_some_and(|c| c.load != chat::Load::Loading) {
+                    self.fetch_chat();
+                }
+            }
             Cmd::Gateway(GatewayEvent::Offline) => self.online = false,
             Cmd::Gateway(GatewayEvent::SignedOut) => {
                 self.sign_out(false).await;
@@ -956,8 +1297,10 @@ impl Controller {
                     self.trim_soon();
                 }
                 let change = self.model.apply(&v, self.call_channel.as_deref());
+                let chat_changed = self.apply_chat_event(&v);
                 match change {
-                    Change::None => return true,
+                    Change::None if !chat_changed => return true,
+                    Change::None => {}
                     Change::Moved { node, to, token } => {
                         if self.call.is_some() {
                             if let Some(url) = self.node_url(&node) {
@@ -1000,11 +1343,17 @@ impl Controller {
                 self.leave_call().await;
                 self.join(ch, None);
             }
-            Cmd::Joined(ch, result) => match result {
+            // a join from before a leave or another join: not wanted any more
+            Cmd::Joined(number, _, result) if number != self.call_number => {
+                if let Ok(call) = result {
+                    close_call(call);
+                }
+            }
+            Cmd::Joined(_, ch, result) => match result {
                 Ok(call) => {
                     if self.call_channel.is_none() {
                         // left while connecting
-                        call.leave().await;
+                        close_call(call);
                     } else {
                         self.call_channel = Some(ch);
                         self.call = Some(call);
@@ -1015,14 +1364,33 @@ impl Controller {
                     }
                 }
                 Err(e) => {
+                    // going back in after a drop: the network is often still
+                    // down for a while (Wi-Fi, waking up): keep trying, with
+                    // longer waits, before giving up
+                    if self.rejoins > 0 && self.rejoins < MAX_REJOINS {
+                        if let Some(ch) = self.call_channel.clone() {
+                            self.rejoins += 1;
+                            log::warn!("joining again failed ({e:#}); try {}", self.rejoins);
+                            self.call_state = "Reconnecting…".into();
+                            self.schedule_rejoin(ch);
+                            self.render();
+                            return true;
+                        }
+                    }
                     self.call_channel = None;
                     self.call_state.clear();
+                    self.rejoins = 0;
+                    // no call: the 20 Hz tick stops
+                    self.sync_ticker();
                     self.show_error(format!("Could not join: {e:#}"));
                 }
             },
             Cmd::Leave => self.leave_call().await,
-            Cmd::CallEvent(e) => match e {
+            // from a call already left
+            Cmd::CallEvent(number, _) if number != self.call_number => {}
+            Cmd::CallEvent(_, e) => match e {
                 CallEvent::Speakers(ids) => self.speakers = ids.into_iter().collect(),
+                CallEvent::Sharing(ids) => self.sharing = ids.into_iter().collect(),
                 CallEvent::Reconnecting => self.call_state = "Reconnecting…".into(),
                 CallEvent::Reconnected => self.call_state = "Connected".into(),
                 CallEvent::Rights { speak, hear } => {
@@ -1039,30 +1407,30 @@ impl Controller {
                 }
                 CallEvent::Ended(reason) => {
                     let on_purpose = self.leaving_on_purpose;
+                    self.end_share();
                     let channel = self.call_channel.clone();
                     if let Some(call) = self.call.take() {
-                        call.leave().await;
+                        close_call(call);
                     }
                     self.call_channel = None;
                     self.call_state.clear();
                     self.speakers.clear();
+                    self.voices.clear();
+                    self.sharing.clear();
+                    // no call (even while trying again): the 20 Hz tick stops
+                    self.sync_ticker();
                     // the network dropped (not: another device, removed,
                     // room gone): go back in by ourselves, a few times
                     let final_reason = ["Duplicate", "ParticipantRemoved", "RoomDeleted", "ClientInitiated"]
                         .iter()
                         .any(|r| reason.contains(r));
-                    if !on_purpose && !final_reason && self.rejoins < 5 {
+                    if !on_purpose && !final_reason && self.rejoins < MAX_REJOINS {
                         if let Some(ch) = channel {
                             self.rejoins += 1;
                             log::warn!("call ended ({reason}); joining again, try {}", self.rejoins);
                             self.call_channel = Some(ch.clone());
                             self.call_state = "Reconnecting…".into();
-                            let tx = self.tx.clone();
-                            let wait = Duration::from_secs(self.rejoins as u64);
-                            tokio::spawn(async move {
-                                tokio::time::sleep(wait).await;
-                                let _ = tx.send(Cmd::Rejoin(ch));
-                            });
+                            self.schedule_rejoin(ch);
                             self.render();
                             return true;
                         }
@@ -1098,7 +1466,7 @@ impl Controller {
                 } else {
                     self.settings.collapsed.push(id);
                 }
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::Level(name, v) => {
                 let v = if (v - 1.0).abs() < 0.03 { 1.0 } else { v.clamp(0.0, 2.0) };
@@ -1108,7 +1476,7 @@ impl Controller {
                     _ => {}
                 }
                 self.sync_audio_flags();
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::Silence(id, on) => {
                 if on {
@@ -1117,7 +1485,7 @@ impl Controller {
                     self.settings.silenced.remove(&id);
                 }
                 self.shared.set_gain(&id, self.settings.gain(&id));
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::Volume(id, v) => {
                 // moving the slider of someone you muted brings them back
@@ -1128,14 +1496,14 @@ impl Controller {
                 } else {
                     self.settings.volumes.insert(id, v);
                 }
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::OpenSettings => {
                 self.page = "settings";
                 self.inputs = audio::input_names();
                 self.outputs = audio::output_names();
                 if self.settings.push_to_talk {
-                    self.start_ptt();
+                    self.start_keys();
                 }
                 self.sync_ticker();
                 self.sync_mic_test();
@@ -1149,17 +1517,27 @@ impl Controller {
                 self.sync_ticker();
                 self.sync_mic_test();
             }
+            Cmd::WindowSize(w, h) => {
+                // a minimised or hidden window reports nothing useful
+                let (lo, hi) = (settings::WINDOW_MIN, settings::WINDOW_MAX);
+                let fits = (lo.0..=hi.0).contains(&w) && (lo.1..=hi.1).contains(&h);
+                let moved = (w - self.settings.window_width).abs() >= 1.0 || (h - self.settings.window_height).abs() >= 1.0;
+                if fits && moved {
+                    self.settings.window_width = w;
+                    self.settings.window_height = h;
+                    // written once the dragging stops (save_settings waits)
+                    self.save_settings();
+                }
+            }
             Cmd::PickInput(i) => {
                 self.settings.input = if i == 0 { String::new() } else { self.inputs.get(i - 1).cloned().unwrap_or_default() };
-                self.settings.save();
-                self.restart_audio();
-                self.sync_mic_test();
+                self.save_settings();
+                self.reopen_devices();
             }
             Cmd::PickOutput(i) => {
                 self.settings.output = if i == 0 { String::new() } else { self.outputs.get(i - 1).cloned().unwrap_or_default() };
-                self.settings.save();
-                self.restart_audio();
-                self.sync_mic_test();
+                self.save_settings();
+                self.reopen_devices();
             }
             Cmd::Option(name, on) => {
                 match name.as_str() {
@@ -1177,14 +1555,20 @@ impl Controller {
                     "overlay" => self.settings.overlay = on,
                     "overlay-always" => self.settings.overlay_always = on,
                     "overlay-speaking-only" => self.settings.overlay_speaking_only = on,
+                    "dock" => self.settings.dock = on,
+                    "dock-autotuck" => self.settings.dock_autotuck = on,
+                    "hide-from-capture" => {
+                        self.settings.hide_from_capture = on;
+                        privacy::HIDE.store(on, Ordering::Relaxed);
+                    }
                     "ptt" => {
                         self.settings.push_to_talk = on;
                         self.ptt_held = false;
-                        self.start_ptt();
+                        self.start_keys();
                     }
                     _ => {}
                 }
-                self.settings.save();
+                self.save_settings();
                 self.sync_audio_flags();
                 if matches!(name.as_str(), "echo" | "agc" | "high-quality") {
                     self.apply_processing();
@@ -1196,7 +1580,7 @@ impl Controller {
             }
             Cmd::Isolation(level) => {
                 self.settings.isolation = level.clamp(0, 3) as u8;
-                self.settings.save();
+                self.save_settings();
                 self.apply_processing();
             }
             Cmd::OpenLink(path) => open_link(&path),
@@ -1206,61 +1590,252 @@ impl Controller {
                 self.shared.set_loopback(on);
             }
             Cmd::TestSound => self.shared.play_test_sound(),
-            Cmd::BindPtt => {
-                self.start_ptt();
-                if self.ptt_allowed {
-                    let now = !self.binding.load(Ordering::Relaxed);
-                    self.binding.store(now, Ordering::Relaxed);
+            Cmd::Bind(action) => {
+                // pressing the same button again stops choosing
+                let again = self.binding.load(Ordering::Relaxed) && self.binding_for == action;
+                self.binding.store(!again, Ordering::Relaxed);
+                self.binding_for = if again { String::new() } else { action };
+                self.start_keys();
+                if !self.ptt_allowed {
+                    self.binding.store(false, Ordering::Relaxed);
+                    self.binding_for.clear();
                 }
             }
-            Cmd::Bound(input) => {
-                if input != Input::Key(53) && input != Input::Key(0x1B) {
-                    self.settings.ptt_key = input.to_code();
-                    *self.ptt_key.lock() = Some(input);
-                    self.settings.save();
+            Cmd::Bound(combo) => {
+                let action = std::mem::take(&mut self.binding_for);
+                if let Some(slot) = self.settings.key_for(&action) {
+                    // Escape clears the key instead
+                    *slot = if combo == Combo::one(CANCEL_KEY) { String::new() } else { combo.to_code() };
+                    // one key, one action: taken from any other action
+                    let code = slot.clone();
+                    if !code.is_empty() {
+                        for other in ["ptt", "mute", "deafen", "overlay", "chat", "share"] {
+                            if other != action {
+                                if let Some(o) = self.settings.key_for(other) {
+                                    if *o == code {
+                                        o.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    *self.keys.lock() = Keys::from_settings(&self.settings);
+                    self.save_settings();
                 }
+                self.start_keys();
+            }
+            Cmd::ToggleShare => {
+                if self.demo {
+                    // no call server: shown as it would be
+                    self.demo_sharing = self.call_channel.is_some() && !self.demo_sharing;
+                    return true;
+                }
+                if self.share.is_some() {
+                    self.end_share();
+                    return true;
+                }
+                if self.share_busy {
+                    return false;
+                }
+                let Some(call) = &self.call else { return false };
+                if self.call_state != "Connected" {
+                    return false;
+                }
+                self.share_busy = true;
+                let room = call.room();
+                let (tx, api, number) = (self.tx.clone(), self.api.clone(), self.call_number);
+                let server = self.call_channel.as_deref().and_then(|c| self.model.server_of(c)).map(|s| s.id.clone());
+                let choice = self.settings.share_quality;
+                tokio::spawn(async move {
+                    // what your account (Plus) and the server's level allow
+                    let limit = match api.entitlements(server.as_deref()).await {
+                        Ok(v) => screen::Limit::from_entitlements(&v),
+                        Err(e) => {
+                            log::info!("screen share limits: {e:#}");
+                            screen::Limit::BASIC
+                        }
+                    };
+                    let result = screen::start(&room, 0, limit.pick(choice)).await;
+                    let _ = tx.send(Cmd::ShareStarted(number, result));
+                });
+            }
+            Cmd::ShareStarted(number, result) => {
+                self.share_busy = false;
+                match result {
+                    // a call left meanwhile: the share goes with it
+                    Ok(share) if number != self.call_number || self.call.is_none() => drop(share),
+                    Ok(share) => {
+                        log::info!("sharing the screen at {}", share.limit.label());
+                        self.share = Some(share);
+                    }
+                    Err(e) => self.show_error(format!("{e:#}")),
+                }
+            }
+            Cmd::ToggleOverlay => {
+                self.settings.overlay = !self.settings.overlay;
+                self.save_settings();
             }
             Cmd::OverlayPick(what, i) => {
                 let i = i.clamp(0, 3) as u8;
                 match what.as_str() {
                     "corner" => self.settings.overlay_corner = i,
                     "size" => self.settings.overlay_size = i.min(2),
+                    "dock-side" => self.settings.dock_side = i.min(2),
+                    "share-quality" => self.settings.share_quality = i.min(2),
                     _ => {}
                 }
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::OverlayOpacity(v) => {
                 self.settings.overlay_opacity = v.clamp(0.3, 1.0);
-                self.settings.save();
+                self.save_settings();
             }
             Cmd::PttHeld(down) => {
                 self.ptt_held = down;
                 self.sync_audio_flags();
             }
             Cmd::Tick => {
+                // a microphone or speakers that stopped working (or could
+                // not be opened): say so once, instead of a silent call
+                let trouble = self.shared.device_trouble();
+                if trouble != self.device_trouble {
+                    let new = trouble & !self.device_trouble;
+                    self.device_trouble = trouble;
+                    if new & audio::MIC_DOWN != 0 {
+                        self.show_error("Your microphone isn't working. Check that it is plugged in, or pick another in Settings.");
+                    } else if new & audio::SPEAKERS_DOWN != 0 {
+                        self.show_error("Your speakers or headset aren't working. Check that they are plugged in, or pick others in Settings.");
+                    }
+                    self.render();
+                    return true;
+                }
                 // redraw only when the local speaking ring changes (or the
                 // settings mic meter is showing)
+                // sound that ran out while playing (a person muting also
+                // ends theirs once): the log tells network or device
+                // trouble apart from the cleaning
+                for (id, times, delay) in self.shared.take_gaps() {
+                    let who = if id.starts_with('\0') { "the sound test" } else { id.as_str() };
+                    log::info!("sound ran out for {who} ({times}x); playout delay now {delay} ms");
+                }
                 let now = self.shared.speaking.load(Ordering::Relaxed);
                 if self.page == "settings" {
                     log::trace!("mic level {:.4} (test open: {})", self.shared.level(), self.mic_test.is_some());
                 }
-                if now == self.last_local_speaking && self.page != "settings" {
+                let voices: HashMap<String, bool> =
+                    if self.call.is_some() { self.shared.call_voices().into_iter().collect() } else { HashMap::new() };
+                let ages_old = self.chat_minute_passed() | self.typing_expired();
+                if now == self.last_local_speaking && voices == self.voices && self.page != "settings" && !ages_old {
                     return true;
                 }
                 self.last_local_speaking = now;
+                self.voices = voices;
+            }
+            Cmd::Chat(c) => {
+                if !self.handle_chat(c) {
+                    return true;
+                }
+            }
+            Cmd::ChatKey => {
+                let docked = self.settings.dock;
+                let ui = self.ui.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    use slint::winit_030::WinitWindowAccessor;
+                    if docked {
+                        dock::with(|d| if d.is_out() { d.tuck() } else { d.slide_out() });
+                    } else if let Some(ui) = ui.upgrade() {
+                        let focused = ui.window().is_visible()
+                            && ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false);
+                        if focused {
+                            let _ = ui.hide();
+                        } else {
+                            let _ = ui.show();
+                            ui.set_chat_focus_tick(ui.get_chat_focus_tick() + 1);
+                            dock::take_focus(&ui);
+                        }
+                    }
+                });
+                if !docked {
+                    self.handle_chat(ChatCmd::Enter);
+                }
+            }
+            Cmd::DockOut => {
+                self.handle_chat(ChatCmd::Enter);
+            }
+            Cmd::DockPlace(place) => {
+                self.settings.dock_place = place.clamp(0.0, 1.0);
+                self.save_settings();
+            }
+            Cmd::FocusServer(id) => {
+                // into a server (its channels), or back to the list of them ("")
+                self.settings.only_server = id;
+                self.save_settings();
             }
             Cmd::ClearError(id) => {
                 if id == self.error_id && self.page != "login" && self.page != "mfa" {
                     self.error.clear();
                 }
             }
+            Cmd::SaveSettings => {
+                self.save_pending = false;
+                let settings = self.settings.clone();
+                let _ = tokio::task::spawn_blocking(move || settings.save()).await;
+                return true;
+            }
             Cmd::Quit => {
+                // others see you leave now, not when the server gives up on
+                // you; a dead network holds quitting up 3 s at most
+                if let Some(mut call) = self.call.take() {
+                    call.stop_audio();
+                    if tokio::time::timeout(QUIT_LEAVE_TIMEOUT, call.leave()).await.is_err() {
+                        log::warn!("leaving the call took too long; quitting anyway");
+                    }
+                }
                 self.leave_call().await;
+                if self.save_pending {
+                    self.settings.save();
+                }
                 return false;
             }
         }
+        self.sync_chat();
         self.render();
         true
+    }
+
+    /// Go back into `ch` after a wait that grows with each try (1, 2, 4, 8,
+    /// then 15 s: about a minute in all)
+    fn schedule_rejoin(&self, ch: String) {
+        let tx = self.tx.clone();
+        let wait = Duration::from_secs((1u64 << (self.rejoins.saturating_sub(1)).min(4)).min(15));
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = tx.send(Cmd::Rejoin(ch));
+        });
+    }
+
+    /// Write the settings soon, once, after a run of changes
+    fn save_settings(&mut self) {
+        // the demo never writes over the person's real settings
+        if self.save_pending || self.demo {
+            return;
+        }
+        self.save_pending = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_DELAY).await;
+            let _ = tx.send(Cmd::SaveSettings);
+        });
+    }
+
+    /// Open the chosen microphone and speakers: in a call only the devices
+    /// change (nobody sees you leave), in Settings the test opens again.
+    fn reopen_devices(&mut self) {
+        let devices = Devices { input: self.settings.input.clone(), output: self.settings.output.clone() };
+        match self.call.as_mut() {
+            Some(call) => call.set_devices(devices),
+            None => self.sync_mic_test(),
+        }
     }
 
     fn restart_audio(&mut self) {
@@ -1320,10 +1895,26 @@ fn apply(ui: &AppWindow, v: View) {
     });
     sync_model(&ui.get_people(), v.people);
     sync_model(&ui.get_rows(), v.rows);
+    ui.set_server_head(v.server);
+    ui.set_sharing_me(v.sharing_me);
+    ui.set_share_busy(v.share_busy);
+    ui.set_share_label(v.share_label.into());
     ui.set_muted(v.muted);
     ui.set_deafened(v.deafened);
     ui.set_ptt(v.ptt);
     ui.set_ptt_label(v.ptt_label.into());
+    ui.set_mute_label(v.mute_label.into());
+    ui.set_deafen_label(v.deafen_label.into());
+    ui.set_overlay_label(v.overlay_label.into());
+    ui.set_chat_label(v.chat_label.into());
+    ui.set_dock_on(v.dock.on);
+    ui.set_dock_autotuck(v.settings.dock_autotuck);
+    ui.set_hide_from_capture(v.settings.hide_from_capture);
+    ui.set_share_quality(v.settings.share_quality as i32);
+    ui.set_share_key_label(Combo::from_code(&v.settings.share_key).map(|c| c.label()).unwrap_or_default().into());
+    ui.set_dock_side(v.dock.side as i32);
+    dock::with(|d| d.update(v.dock));
+    ui.set_binding_for(v.binding_for.into());
     ui.set_ptt_held(v.ptt_held);
     ui.set_can_speak(v.can_speak);
     ui.set_can_hear(v.can_hear);
@@ -1355,6 +1946,7 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_speaker_volume(v.settings.speaker_volume);
     ui.set_binding(v.binding);
     ui.set_ptt_allowed(v.ptt_allowed);
+    chat_page::apply(ui, v.chat);
     TRAY.with(|t| {
         if let Some(t) = t.borrow().as_ref() {
             t.update(v.in_call, v.muted || v.deafened, v.deafened);
@@ -1368,19 +1960,30 @@ thread_local! {
 
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,zrzur_voice=info")).init();
+    // already running (Windows): that copy shows its window, this one ends
+    if !reopen::first_copy() {
+        log::info!("already running: showing that window");
+        return Ok(());
+    }
     // two TLS backends get linked in by the libraries; use one
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // The software renderer: no GPU context, the least memory for a small
-    // window. ZRZUR_RENDERER=femtovg switches to OpenGL.
+    // window (the OpenGL one costs 60-200 MB more). ZRZUR_RENDERER=femtovg
+    // switches to OpenGL, for testing.
     let renderer = std::env::var("ZRZUR_RENDERER").unwrap_or_else(|_| "software".into());
+    select_backend(renderer)?;
+    main_after_backend()
+}
+
+fn select_backend(renderer: String) -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name(renderer)
-        .with_winit_window_attributes_hook(|attrs| {
+        .with_winit_window_attributes_hook(move |attrs| {
             use slint::winit_030::winit::window::Theme;
             // dark window frame everywhere, like the rest of the app
-            let attrs = overlay::attributes(attrs.with_theme(Some(Theme::Dark)));
+            let attrs = dock::attributes(overlay::attributes(attrs.with_theme(Some(Theme::Dark))));
             // macOS: no light title bar; the window's buttons sit on our own
             // dark top strip, next to the logo
             #[cfg(target_os = "macos")]
@@ -1395,8 +1998,16 @@ fn main() -> anyhow::Result<()> {
             };
             // Windows: no light system frame; our dark top strip carries
             // minimize and close on the right, with Windows 11 round corners
+            // (not the overlay: it gets no frame, corners or shadow at all,
+            // or Windows draws a glass box around it)
             #[cfg(target_os = "windows")]
-            let attrs = {
+            let attrs = if overlay::making() || dock::making() {
+                use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+                attrs
+                    .with_decorations(false)
+                    .with_undecorated_shadow(false)
+                    .with_corner_preference(CornerPreference::DoNotRound)
+            } else {
                 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
                 use slint::winit_030::winit::platform::windows::IconExtWindows;
                 use slint::winit_030::winit::window::Icon;
@@ -1416,8 +2027,10 @@ fn main() -> anyhow::Result<()> {
             };
             attrs
         })
-        .select()?;
+        .select()
+}
 
+fn main_after_backend() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("zrzur-voice")
@@ -1425,15 +2038,27 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     let ui = AppWindow::new()?;
+    // every part of the app talks to the controller through this
+    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_people(ModelRc::new(VecModel::<Person>::default()));
     ui.set_rows(ModelRc::new(VecModel::<Row>::default()));
     ui.set_inputs(ModelRc::new(VecModel::<SharedString>::default()));
     ui.set_outputs(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.set_chat_lines(ModelRc::new(VecModel::<ChatLine>::default()));
+    ui.set_chat_quick(ModelRc::new(VecModel::<ChatReact>::default()));
+    chat_page::SCALE.store(ui.window().scale_factor().to_bits(), Ordering::Relaxed);
     PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
     // the overlay over games (hidden until a call and a full-screen game)
     let over = PICTURES.with(|list| overlay::Overlay::new(ModelRc::from(list.clone())));
     overlay::OVERLAY.with(|o| *o.borrow_mut() = over);
+    // the side button (made now, shown only when turned on)
+    {
+        let (t, out) = (tx.clone(), tx.clone());
+        let side = dock::Dock::new(&ui, move |place| drop(t.send(Cmd::DockPlace(place))), move || drop(out.send(Cmd::DockOut)));
+        dock::DOCK.with(|d| *d.borrow_mut() = side);
+    }
+    ui.on_tuck(|| dock::with(|d| d.tuck()));
     ui.set_mac(cfg!(target_os = "macos") && !windows_look());
     ui.set_frameless(cfg!(target_os = "windows"));
     {
@@ -1445,11 +2070,20 @@ fn main() -> anyhow::Result<()> {
             }
         });
         let w = weak.clone();
+        let quit = tx.clone();
         ui.on_close_window(move || {
+            // the side button is on: into the screen's edge
+            if dock::enabled() {
+                dock::with(|d| d.tuck());
+                return;
+            }
             // to the tray, as closing does everywhere, and free what
             // drawing the window used
             if TRAY.with(|t| t.borrow().is_none()) {
-                let _ = slint::quit_event_loop();
+                // no tray (Linux): quit, leaving the call properly first
+                if quit.send(Cmd::Quit).is_err() {
+                    let _ = slint::quit_event_loop();
+                }
                 return;
             }
             if let Some(ui) = w.upgrade() {
@@ -1460,18 +2094,81 @@ fn main() -> anyhow::Result<()> {
                 });
             }
         });
+        let w = weak.clone();
         ui.on_drag_window(move || {
             use slint::winit_030::WinitWindowAccessor;
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = w.upgrade() {
                 ui.window().with_winit_window(|w| {
                     let _ = w.drag_window();
                 });
             }
         });
+        // our own edges (no system frame on Windows): the system resizes
+        ui.on_resize_window(move |direction| {
+            use slint::winit_030::winit::window::ResizeDirection as D;
+            use slint::winit_030::WinitWindowAccessor;
+            let direction = match direction {
+                0 => D::East,
+                1 => D::North,
+                2 => D::NorthEast,
+                3 => D::NorthWest,
+                4 => D::South,
+                5 => D::SouthEast,
+                6 => D::SouthWest,
+                _ => D::West,
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    if let Err(e) = w.drag_resize_window(direction) {
+                        log::warn!("resize: {e}");
+                    }
+                });
+            }
+        });
+        let t = tx.clone();
+        ui.on_window_size(move |w, h| drop(t.send(Cmd::WindowSize(w, h))));
+        // Windows does not run our key listener while this window is in
+        // front: choosing a key in the settings, or a shortcut with the
+        // window open, would do nothing. The window passes them on itself.
+        #[cfg(target_os = "windows")]
+        {
+            use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
+            use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
+            use slint::winit_030::{EventResult, WinitWindowAccessor};
+            ui.window().on_winit_window_event(|_, event| {
+                match event {
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        if let Some(input) = event.physical_key.to_scancode().and_then(zrzur_hotkey::key_from_scancode) {
+                            zrzur_hotkey::feed(input, event.state == ElementState::Pressed);
+                        }
+                    }
+                    WindowEvent::MouseInput { state, button, .. } => {
+                        // the same numbers as the listener: 2 middle, 3/4 side
+                        let b = match button {
+                            MouseButton::Middle => Some(2),
+                            MouseButton::Back => Some(3),
+                            MouseButton::Forward => Some(4),
+                            _ => None,
+                        };
+                        if let Some(b) = b {
+                            zrzur_hotkey::feed(Input::Mouse(b), *state == ElementState::Pressed);
+                        }
+                    }
+                    _ => {}
+                }
+                EventResult::Propagate
+            });
+        }
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     let settings = Settings::load();
+    // the demo is for screenshots of the design: it stays capturable
+    let demo_run = std::env::var_os("ZRZUR_DEMO").is_some();
+    privacy::HIDE.store(settings.hide_from_capture && !demo_run, Ordering::Relaxed);
+    // the size the person left the window at
+    if settings.window_width > 0.0 && settings.window_height > 0.0 {
+        ui.window().set_size(slint::LogicalSize::new(settings.window_width, settings.window_height));
+    }
     // The saved session is read after the window is up:
     // macOS may ask the user's OK first, and the window must not wait on it.
     let start_hidden = settings.start_minimised || std::env::args().any(|a| a == "--hidden");
@@ -1488,7 +2185,11 @@ fn main() -> anyhow::Result<()> {
         let t = tx.clone();
         ui.on_toggle_server(move |id| drop(t.send(Cmd::ToggleServer(id.into()))));
         let t = tx.clone();
+        ui.on_focus_server(move |id| drop(t.send(Cmd::FocusServer(id.into()))));
+        let t = tx.clone();
         ui.on_leave(move || drop(t.send(Cmd::Leave)));
+        let t = tx.clone();
+        ui.on_toggle_share(move || drop(t.send(Cmd::ToggleShare)));
         let t = tx.clone();
         ui.on_toggle_mute(move || drop(t.send(Cmd::ToggleMute)));
         let t = tx.clone();
@@ -1530,9 +2231,72 @@ fn main() -> anyhow::Result<()> {
         let t = tx.clone();
         ui.on_open_link(move |p| drop(t.send(Cmd::OpenLink(p.into()))));
         let t = tx.clone();
+        ui.on_chat_send(move |text| {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return false;
+            }
+            // too long: the controller says so, the text stays to shorten
+            let fits = text.chars().count() <= chat::MAX_LEN;
+            let _ = t.send(Cmd::Chat(ChatCmd::Send(text)));
+            fits
+        });
+        let t = tx.clone();
+        ui.on_chat_retry(move |id| drop(t.send(Cmd::Chat(ChatCmd::Retry(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_discard(move |id| drop(t.send(Cmd::Chat(ChatCmd::Discard(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_enter(move || drop(t.send(Cmd::Chat(ChatCmd::Enter))));
+        let t = tx.clone();
+        ui.on_chat_back(move || drop(t.send(Cmd::Chat(ChatCmd::Back))));
+        let t = tx.clone();
+        ui.on_chat_open_in_zrzur(move || drop(t.send(Cmd::Chat(ChatCmd::OpenInZrzur))));
+        let t = tx.clone();
+        ui.on_chat_link(move |id, url| drop(t.send(Cmd::Chat(ChatCmd::Link(id.into(), url.into())))));
+        let t = tx.clone();
+        ui.on_chat_reply(move |id| drop(t.send(Cmd::Chat(ChatCmd::Reply(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_reply_cancel(move || drop(t.send(Cmd::Chat(ChatCmd::ReplyCancel))));
+        let t = tx.clone();
+        ui.on_chat_react(move |id, emoji| drop(t.send(Cmd::Chat(ChatCmd::React(id.into(), emoji.into())))));
+        let t = tx.clone();
+        ui.on_chat_edit(move |id| drop(t.send(Cmd::Chat(ChatCmd::Edit(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_edit_last(move || drop(t.send(Cmd::Chat(ChatCmd::EditLast))));
+        let t = tx.clone();
+        ui.on_chat_edit_cancel(move || drop(t.send(Cmd::Chat(ChatCmd::EditCancel))));
+        let t = tx.clone();
+        ui.on_chat_delete(move |id| drop(t.send(Cmd::Chat(ChatCmd::Delete(id.into())))));
+        let t = tx.clone();
+        ui.on_chat_draft(move |text| drop(t.send(Cmd::Chat(ChatCmd::Draft(text.to_string())))));
+        let t = tx.clone();
+        ui.on_chat_open_file(move |url| drop(t.send(Cmd::Chat(ChatCmd::OpenFile(url.into())))));
+        let t = tx.clone();
+        ui.on_chat_component(move |m, id, url| drop(t.send(Cmd::Chat(ChatCmd::Component(m.into(), id.into(), url.into())))));
+        let t = tx.clone();
+        ui.on_chat_select(move |m, id| drop(t.send(Cmd::Chat(ChatCmd::SelectOpen(m.into(), id.into())))));
+        let t = tx.clone();
+        ui.on_chat_picker_pick(move |v| drop(t.send(Cmd::Chat(ChatCmd::PickerPick(v.into())))));
+        let t = tx.clone();
+        ui.on_chat_picker_search(move |v| drop(t.send(Cmd::Chat(ChatCmd::PickerSearch(v.into())))));
+        let t = tx.clone();
+        ui.on_chat_picker_confirm(move || drop(t.send(Cmd::Chat(ChatCmd::PickerConfirm))));
+        let t = tx.clone();
+        ui.on_chat_picker_close(move || drop(t.send(Cmd::Chat(ChatCmd::PickerClose))));
+        let t = tx.clone();
+        ui.on_chat_modal_input(move |i, v| drop(t.send(Cmd::Chat(ChatCmd::ModalInput(i.max(0) as usize, v.into())))));
+        let t = tx.clone();
+        ui.on_chat_modal_check(move |i| drop(t.send(Cmd::Chat(ChatCmd::ModalCheck(i.max(0) as usize)))));
+        let t = tx.clone();
+        ui.on_chat_modal_choose(move |i| drop(t.send(Cmd::Chat(ChatCmd::ModalChoose(i.max(0) as usize)))));
+        let t = tx.clone();
+        ui.on_chat_modal_submit(move || drop(t.send(Cmd::Chat(ChatCmd::ModalSubmit))));
+        let t = tx.clone();
+        ui.on_chat_modal_close(move || drop(t.send(Cmd::Chat(ChatCmd::ModalClose))));
+        let t = tx.clone();
         ui.on_level(move |n, v| drop(t.send(Cmd::Level(n.into(), v))));
         let t = tx.clone();
-        ui.on_bind_ptt(move || drop(t.send(Cmd::BindPtt)));
+        ui.on_bind_key(move |what| drop(t.send(Cmd::Bind(what.into()))));
         let t = tx.clone();
         ui.on_sign_out(move || drop(t.send(Cmd::SignOut)));
     }
@@ -1576,12 +2340,19 @@ fn main() -> anyhow::Result<()> {
                     if !ui.window().is_visible() {
                         let _ = ui.show();
                     }
+                    // opened again while the window was behind others or
+                    // minimised: bring it to the front
+                    use slint::winit_030::WinitWindowAccessor;
+                    ui.window().with_winit_window(|w| {
+                        w.set_minimized(false);
+                        w.focus_window();
+                    });
                 }
             });
         });
     }
 
-    let key = Input::from_code(&settings.ptt_key);
+    let keys = Keys::from_settings(&settings);
     let mut controller = Controller {
         tx: tx.clone(),
         ui: ui.as_weak(),
@@ -1592,6 +2363,7 @@ fn main() -> anyhow::Result<()> {
         settings,
         shared: audio::Shared::new(),
         gateway: None,
+        gateway_send: None,
         online: false,
         page: "loading",
         busy: false,
@@ -1600,10 +2372,16 @@ fn main() -> anyhow::Result<()> {
         mfa_ticket: None,
         mfa_methods: Vec::new(),
         call: None,
+        share: None,
+        share_busy: false,
+        demo_sharing: false,
         call_channel: None,
         call_state: String::new(),
         leaving_on_purpose: false,
+        call_number: 0,
         speakers: HashSet::new(),
+        voices: HashMap::new(),
+        sharing: HashSet::new(),
         muted: false,
         deafened: false,
         ptt_held: false,
@@ -1611,7 +2389,8 @@ fn main() -> anyhow::Result<()> {
         can_hear: true,
         ptt_allowed: true,
         binding: Arc::new(AtomicBool::new(false)),
-        ptt_key: Arc::new(parking_lot::Mutex::new(key)),
+        binding_for: String::new(),
+        keys: Arc::new(parking_lot::Mutex::new(keys)),
         fetching: HashSet::new(),
         voice_levels: Vec::new(),
         inputs: Vec::new(),
@@ -1627,6 +2406,12 @@ fn main() -> anyhow::Result<()> {
         handoff: None,
         handoff_number: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         handoff_tried: false,
+        save_pending: false,
+        device_trouble: 0,
+        chat: None,
+        chat_page: Default::default(),
+        chat_media: Default::default(),
+        demo: false,
     };
 
     runtime.spawn(async move {
@@ -1637,6 +2422,7 @@ fn main() -> anyhow::Result<()> {
             // sample data for looking at the design without an account
             controller.model = model::demo();
             controller.online = true;
+            controller.demo = true;
             controller.page = match kind.as_str() {
                 "login" | "handoff" => "login",
                 "mfa" => "mfa",
@@ -1657,12 +2443,47 @@ fn main() -> anyhow::Result<()> {
                 controller.settings.overlay = true;
                 controller.settings.overlay_always = true;
             }
-            if kind == "call" || kind == "ptt" || kind == "overlay" {
+            // inside a server, with its channels
+            if kind == "server" || kind == "share" {
+                controller.settings.only_server = "s1".into();
+            }
+            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "commands" || kind == "options" || kind == "share" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
+                // someone sharing a screen: the LIVE badge
+                if let Some(p) = controller.model.voice.get_mut("v1").and_then(|l| l.iter_mut().find(|p| p.id == "u2")) {
+                    p.sharing = true;
+                }
                 controller.settings.push_to_talk = kind == "ptt";
                 controller.settings.ptt_key = "mouse:3".into();
+                controller.sync_chat();
+                if kind == "chat" || kind == "commands" || kind == "options" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
+                    controller.handle_chat(ChatCmd::Enter);
+                }
+                // a command picked: the values of its first option
+                if kind == "options" {
+                    controller.compose("/match mode:".into());
+                    controller.handle_chat(ChatCmd::Draft("/match mode:".into()));
+                }
+                // the bot's suggestions for a map (autocomplete)
+                if kind == "auto" {
+                    controller.compose("/match mode:Ranked map:i".into());
+                    controller.handle_chat(ChatCmd::Draft("/match mode:Ranked map:i".into()));
+                }
+                // a bot's menu or form, open
+                if kind == "picker" || kind == "maps" || kind == "form" {
+                    controller.demo_overlay(kind.as_str());
+                }
+                // `/` typed: the command list over the composer
+                if kind == "commands" {
+                    controller.compose("/".into());
+                    controller.handle_chat(ChatCmd::Draft("/".into()));
+                }
+                // your screen in the call
+                if kind == "share" {
+                    controller.demo_sharing = true;
+                }
             }
         } else { match saved {
             Some(s) => controller.start_session(s),
@@ -1684,9 +2505,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
         }
-        if controller.settings.push_to_talk {
-            controller.start_ptt();
-        }
+        *controller.keys.lock() = Keys::from_settings(&controller.settings);
+        controller.start_keys();
         controller.sync_audio_flags();
         controller.render();
         while let Some(cmd) = rx.recv().await {
@@ -1704,13 +2524,41 @@ fn main() -> anyhow::Result<()> {
         // what drawing it used while you play
         let t = tx.clone();
         ui.window().on_close_requested(move || {
-            // no tray to come back from (Linux for now): closing quits
+            // the side button is on: into the screen's edge
+            if dock::enabled() {
+                dock::with(|d| d.tuck());
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            // no tray to come back from (Linux for now): closing quits,
+            // leaving the call properly first
             if TRAY.with(|t| t.borrow().is_none()) {
-                let _ = slint::quit_event_loop();
+                if t.send(Cmd::Quit).is_err() {
+                    let _ = slint::quit_event_loop();
+                }
+                return slint::CloseRequestResponse::HideWindow;
             }
             let _ = t.send(Cmd::Trim);
             slint::CloseRequestResponse::HideWindow
         });
+    }
+    // out of streams and recordings (Settings): set once the window exists
+    // (it may first show later, from the tray), and again when changed
+    {
+        let weak = ui.as_weak();
+        let last = std::cell::Cell::new(None::<bool>);
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
+            use slint::winit_030::WinitWindowAccessor;
+            let hide = privacy::HIDE.load(Ordering::Relaxed);
+            if last.get() == Some(hide) {
+                return;
+            }
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.window().with_winit_window(privacy::apply).is_some() {
+                last.set(Some(hide));
+            }
+        });
+        PRIVACY_SET.with(|t| *t.borrow_mut() = Some(timer));
     }
     if !start_hidden {
         ui.show()?;
@@ -1722,22 +2570,31 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    static PRIVACY_SET: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Open a page of the Zrzur website (only paths on app.zrzur.com, so the
 /// window can never be made to open anything else).
 fn open_link(path: &str) {
     if !path.starts_with('/') || path.contains("..") {
         return;
     }
-    let url = format!("https://app.zrzur.com{path}");
+    open_url(&format!("https://app.zrzur.com{path}"));
+}
+
+/// Open an address in the browser. Callers check it is a web address
+/// (`open_link`, `chat_page::open_web`).
+fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(&url).spawn();
+    let r = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
     let r = {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).creation_flags(0x0800_0000).spawn()
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).spawn()
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let r = std::process::Command::new("xdg-open").arg(&url).spawn();
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
     if let Err(e) = r {
         log::warn!("open {url}: {e}");
     }

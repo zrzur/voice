@@ -3,19 +3,26 @@ import { ScrollView } from "std-widgets.slint";
 
 // The phone app's dark palette (apps/mobile/src/theme/palette.ts, DARK)
 export global Theme {
-    out property <color> app: #0D0E16;          // frame
-    out property <color> bg: #0D0E16;           // frame: the whole window
-    out property <color> card: #12131B;         // floating
-    out property <color> card-border: #2E3145;  // popoverBorder
-    out property <color> raised: #12131B;
-    out property <color> input: #181921;        // field
-    out property <color> field-border: #F0F1F817;
-    out property <color> line: #303348;         // borderSoft
-    out property <color> subtle: #FFFFFF0F;     // borderSubtle, navHover
-    out property <color> hover: #FFFFFF0F;
-    out property <color> selected: #26272F;     // navSelected
-    out property <color> tonal: #303348;
-    out property <color> tonal-hover: #3B3F58;
+    out property <color> app: #0D0E16;  // frame
+    out property <color> bg: #0D0E16;   // the whole window
+    // Dark only, for games: near-black navy surfaces that step up a little,
+    // never grey; colour comes from the raspberry accent and the live teal.
+    out property <color> card: #11121B;  // floating
+    out property <color> card-border: #FFFFFF12;
+    out property <color> raised: #11121B;
+    out property <color> input: #151621; // field
+    out property <color> field-border: #FFFFFF14;
+    out property <color> field-hover: #FFFFFF24;
+    out property <color> line: #FFFFFF14;
+    out property <color> subtle: #FFFFFF0D;
+    out property <color> hover: #FFFFFF0A;
+    out property <color> pressed: #FFFFFF05;
+    out property <color> selected: #1A1C2B;
+    out property <color> tonal: #1C1E2E;
+    out property <color> tonal-hover: #262940;
+    out property <color> tonal-pressed: #2E3250;
+    // the live teal, faint: the room you are in, "2 in voice"
+    out property <color> live-soft: #55DCC81A;
     out property <color> ink: #F0F1F8;
     out property <color> sec: #B5B6BD;          // fg2
     out property <color> muted: #979BB1;
@@ -29,6 +36,33 @@ export global Theme {
     out property <color> error-bg: #F2748829;   // danger at 16 %
     out property <color> danger-fill: #B85867;
     out property <color> danger-fill-pressed: #A04D5A;
+    // the chat, as the web app's channel (proposal 0004)
+    // one dark surface with the rest of the window: no seam between the
+    // chat, the title strip and your bar
+    out property <color> chat-bg: #0D0E16;
+    out property <color> chat-hover: #FFFFFF08;
+    out property <color> chat-sec: #A1A5B8;
+    out property <color> chat-line: #FFFFFF12;
+    out property <color> composer: #14151F;
+    out property <color> composer-border: #FFFFFF14;
+    out property <color> composer-focus: #EC3D78A6;  // the app's focus ring
+    // the Zrzur app's values (zrzurTheme.ts): a message naming you is pink
+    // at 10 % with a 2 px #FF5BA8 edge; embeds a soft box; reactions white
+    // at 7 % (12 % on hover), yours with the accent's edge
+    out property <color> mention-bg: #FF5BA81A;
+    out property <color> mention-hover: #FF5BA824;
+    out property <color> mention-bar: #FF5BA8;
+    out property <color> link: #64A9FF;
+    out property <brush> box: @linear-gradient(180deg, #1C1E2A 0%, #171925 100%);
+    out property <color> box-hover: #171823;
+    out property <color> box-border: #F0F1F814;
+    out property <color> tile: #181926;
+    out property <color> react: #F0F1F812;
+    out property <color> react-hover: #F0F1F81F;
+    out property <color> react-mine: #F0F1F81A;
+    // menus and the hover toolbar (they float over words)
+    out property <color> menu: #161722;
+    out property <color> elbow: #3B3F58;
 }
 
 export struct Person {
@@ -44,6 +78,8 @@ export struct Person {
     volume: float,
     // muted by you, for you only
     silenced: bool,
+    // sharing a screen now (the LIVE badge)
+    live: bool,
 }
 
 // kind: 0 server, 1 voice channel, 2 person in a channel, 3 section title,
@@ -70,6 +106,196 @@ export struct Row {
     listen: bool,
     // "2/5" when the room has a limit
     limit: string,
+    // a person sharing a screen now (the LIVE badge)
+    live: bool,
+    // only this server is shown (a server; the section title shows "Show all")
+    focus: bool,
+}
+
+// The chat (proposal 0004), drawn as the Zrzur app draws a channel.
+// A file in a message. kind: 0 picture, 1 video, 2 sound, 3 text, 4 other
+export struct ChatFile {
+    kind: int,
+    name: string,
+    // "52.73 KB"
+    size: string,
+    pic: int,
+    // a picture's size on screen (at most 420 wide, its shape kept)
+    w: length,
+    h: length,
+    // the file itself (opened in the browser)
+    url: string,
+}
+
+// A link preview (or a bot's card)
+export struct ChatEmbed {
+    site: string,
+    title: string,
+    description: styled-text,
+    has-description: bool,
+    colour: color,
+    has-colour: bool,
+    url: string,
+    pic: int,
+    w: length,
+    h: length,
+    // the picture is the preview itself; else a small one beside the words
+    large: bool,
+    video: bool,
+}
+
+// A reaction: Twemoji or a server emoji (pic), its count, and yours
+export struct ChatReact {
+    key: string,
+    glyph: string,
+    pic: int,
+    count: int,
+    mine: bool,
+}
+
+// An option of the command being written (the bar over the composer)
+export struct CommandChip {
+    name: string,
+    required: bool,
+    filled: bool,
+    active: bool,
+    insert: string,
+}
+
+// A bot's button under its message. style: 0 primary, 1 secondary,
+// 2 success, 3 danger, 4 link (opens url)
+export struct ChatButton {
+    id: string,
+    label: string,
+    style: int,
+    url: string,
+    disabled: bool,
+    // pressed, the bot has not answered yet
+    busy: bool,
+}
+
+// A piece of what a bot put under its message. kind: 0 a row of buttons,
+// 1 text, 2 a select menu, 3 a line. boxed: inside a card (top, bottom:
+// its first and last piece), with the card's accent colour
+export struct ChatBlock {
+    kind: int,
+    text: styled-text,
+    buttons: [ChatButton],
+    select-id: string,
+    select-text: string,
+    select-chosen: bool,
+    disabled: bool,
+    busy: bool,
+    boxed: bool,
+    top: bool,
+    bottom: bool,
+    has-accent: bool,
+    accent: color,
+}
+
+// A choice in a bot's select menu
+export struct PickItem {
+    value: string,
+    label: string,
+    detail: string,
+    chosen: bool,
+}
+
+// A field of a bot's form. kind: 0 one line, 1 several lines, 2 a tick
+// box, 3 a choice, 4 only in the Zrzur app
+export struct FormField {
+    label: string,
+    detail: string,
+    kind: int,
+    placeholder: string,
+    required: bool,
+    value: string,
+    checked: bool,
+    choice: string,
+}
+
+// One row of the chat. kind: 0 message, 1 day line, 2 "New" line,
+// 3 system message ("Sara joined"), 4 the start of what is loaded
+export struct ChatLine {
+    kind: int,
+    id: string,
+    // the first of a group: picture, name and time shown
+    head: bool,
+    author: string,
+    initial: string,
+    tint: color,
+    // the colour of their highest role
+    name-color: color,
+    pic: int,
+    bot: bool,
+    // "Today at 17:45", and "17:45" beside the rest of a group
+    time: string,
+    clock: string,
+    body: styled-text,
+    has-body: bool,
+    // the words without marks (copied)
+    plain: string,
+    rtl: bool,
+    // only emoji: drawn large
+    big: bool,
+    edited: bool,
+    sending: bool,
+    failed: bool,
+    // you are named in it
+    mentioned: bool,
+    mine: bool,
+    // the message it answers
+    reply: bool,
+    reply-id: string,
+    reply-author: string,
+    reply-color: color,
+    reply-tint: color,
+    reply-initial: string,
+    reply-pic: int,
+    reply-text: string,
+    reply-missing: bool,
+    files: [ChatFile],
+    embeds: [ChatEmbed],
+    reacts: [ChatReact],
+    // a bot's buttons, menus and cards
+    blocks: [ChatBlock],
+    sys-icon: int,
+    sys-tone: int,
+    label: string,
+    // a bot's answer only you see
+    ephemeral: bool,
+}
+
+// A row of the list over the composer while a command is written: a
+// command, a sub-command, an option to fill or a value to pick
+export struct CommandHint {
+    // "/warn", "reason", "Fast"
+    title: string,
+    detail: string,
+    // on the right: the bot, "required" / "optional"
+    side: string,
+    // the composer's whole text once taken
+    insert: string,
+}
+
+// "LIVE" on red, as the Zrzur apps mark someone sharing a screen
+component LiveBadge inherits Rectangle {
+    in property <float> scale: 1;
+    width: live-text.preferred-width + 10px * scale;
+    height: 15px * scale;
+    border-radius: 4px * scale;
+    background: #E5484D;
+    accessible-role: text;
+    accessible-label: "Sharing a screen";
+    live-text := Text {
+        text: "LIVE";
+        color: white;
+        font-size: 9px * scale;
+        font-weight: 800;
+        letter-spacing: 0.4px * scale;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
 }
 
 component Icon inherits Path {
@@ -124,8 +350,74 @@ global Icons {
     out property <string> eye-off: "M19.439 15.439a19.5 19.5 0 0 0 2.105-2.484c.304-.426.456-.64.456-.955 0-.316-.152-.529-.456-.955C20.178 9.129 16.689 5 12 5c-.908 0-1.77.155-2.582.418m-2.67 1.33c-2.017 1.36-3.506 3.195-4.292 4.297-.304.426-.456.64-.456.955 0 .316.152.529.456.955C3.822 14.871 7.311 19 12 19c1.99 0 3.765-.744 5.253-1.747 M9.858 10A2.929 2.929 0 1 0 14 14.142 M3 3l18 18";
     out property <string> shield: "M18.709 3.495C16.817 2.554 14.5 2 12 2s-4.816.554-6.709 1.495c-.928.462-1.392.693-1.841 1.419S3 6.342 3 7.748v3.49c0 5.683 4.542 8.842 7.173 10.196.734.377 1.1.566 1.827.566s1.093-.189 1.827-.566C16.457 20.08 21 16.92 21 11.237V7.748c0-1.406 0-2.108-.45-2.834s-.913-.957-1.841-1.419 M9 11.5s1.408.252 2 2c0 0 1.5-3 4-4";
     out property <string> wave: "M9 3v18M6 7v10M12 6v12M15 9v6M18 7v10M21 11v2M3 11v2";
+    out property <string> chat: "M8 13.5h8m-8-5h4 M6.099 19q-1.949-.192-2.927-1.172C2 16.657 2 14.771 2 11v-.5c0-3.771 0-5.657 1.172-6.828S6.229 2.5 10 2.5h4c3.771 0 5.657 0 6.828 1.172S22 6.729 22 10.5v.5c0 3.771 0 5.657-1.172 6.828S17.771 19 14 19c-.56.012-1.007.055-1.445.155-1.199.276-2.309.89-3.405 1.424-1.563.762-2.344 1.143-2.834.786-.938-.698-.021-2.863.184-3.865";
+    out property <string> copy: "M9 15c0-2.828 0-4.243.879-5.121C10.757 9 12.172 9 15 9h1c2.828 0 4.243 0 5.121.879C22 10.757 22 12.172 22 15v1c0 2.828 0 4.243-.879 5.121C20.243 22 18.828 22 16 22h-1c-2.828 0-4.243 0-5.121-.879C9 20.243 9 18.828 9 16z M17 9c-.003-2.957-.047-4.489-.908-5.538a4 4 0 0 0-.554-.554C14.43 2 12.788 2 9.5 2c-3.287 0-4.931 0-6.038.908a4 4 0 0 0-.554.554C2 4.57 2 6.212 2 9.5c0 3.287 0 4.931.908 6.038a4 4 0 0 0 .554.554c1.05.86 2.58.906 5.538.908";
+    out property <string> send: "M21.048 3.053C18.87.707 2.486 6.453 2.5 8.55c.015 2.379 6.398 3.11 8.167 3.607 1.064.299 1.349.604 1.594 1.72 1.111 5.052 1.67 7.566 2.94 7.622 2.027.09 7.972-16.158 5.847-18.446 M11.5 12.5l3.5-3.5";
+    out property <string> external: "M11 4H7.5C5.6 4 4 5.6 4 7.5v9C4 18.4 5.6 20 7.5 20h9c1.9 0 3.5-1.6 3.5-3.5V13 M14 4h6v6M20 4l-9 9";
+    out property <string> hash: "M4 9h16M4 15h16M10 3 8 21M16 3l-2 18";
+    out property <string> reply: "M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 0 11H11";
+    out property <string> smile: "M22 12c0 5.523-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2s10 4.477 10 10Z M8 15s1.5 2 4 2 4-2 4-2 M9 9.5h.01M15 9.5h.01";
+    out property <string> file: "M14 2.5H8.5A3.5 3.5 0 0 0 5 6v12a3.5 3.5 0 0 0 3.5 3.5h7A3.5 3.5 0 0 0 19 18V7.5z M14 2.5V6a1.5 1.5 0 0 0 1.5 1.5H19 M9 13h6M9 17h4";
+    out property <string> download: "M12 4v11m0 0 4-4m-4 4-4-4 M5 20h14";
+    out property <string> close: "M18 6 6 18M6 6l12 12";
+    out property <string> chevron-back: "M15 6s-6 4.419-6 6 6 6 6 6";
+    out property <string> chevron-up: "M18 15s-4.419-6-6-6-6 6-6 6";
+    out property <string> pencil: "M14.5 5.5l4 4 M4 20l1-4.5L15.586 4.914a2 2 0 0 1 2.828 0l.672.672a2 2 0 0 1 0 2.828L8.5 19 4 20";
+    out property <string> screen: "M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 15.5z M8 20h8 M12 17v3";
+    out property <string> trash: "M4 6.5h16 M9.5 6.5V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v1.5 M6 6.5l.8 11.6A2 2 0 0 0 8.8 20h6.4a2 2 0 0 0 2-1.9L18 6.5 M10 10.5v5.5M14 10.5v5.5";
+    out property <string> focus: "M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10Z M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z M12 12h.01";
+    // the icons of system messages (format.rs `icon`)
+    public pure function system(i: int) -> string {
+        return i == 0 ? plus
+            : i == 1 ? "M5 12h14"
+            : i == 2 ? "M5 12h14m0 0-6-6m6 6-6 6"
+            : i == 3 ? "M19 12H5m0 0 6-6m-6 6 6 6"
+            : i == 4 ? close
+            : i == 5 ? "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z M5 5l14 14"
+            : i == 6 ? hash
+            : i == 7 ? "M15 4.5 19.5 9l-3 1-3.5 3.5.5 4-1.5 1.5-8-8L5.5 9.5l4 .5L13 6.5z M8.5 15.5 4 20"
+            : i == 8 ? "M4.9 10.5c1.4 2.9 3.7 5.2 6.6 6.6l2.2-2.2c.3-.3.7-.4 1.1-.2 1.2.4 2.4.6 3.7.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C9.6 21 3 14.4 3 5.5c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.3.2 2.5.6 3.7.1.4 0 .8-.2 1.1z"
+            : i == 9 ? "M4.9 10.5c1.4 2.9 3.7 5.2 6.6 6.6l2.2-2.2c.3-.3.7-.4 1.1-.2 1.2.4 2.4.6 3.7.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C9.6 21 3 14.4 3 5.5c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.3.2 2.5.6 3.7.1.4 0 .8-.2 1.1z M16 3l5 5m0-5-5 5"
+            : i == 10 ? "M15.5 14.5a6 6 0 1 0-5.6-3.9L3 17.5V21h3.5v-2h2v-2h2l1.4-1.4c1.1.6 2.3.9 3.6.9Z M17 7.5h.01"
+            : i == 11 ? chat
+            : i == 12 ? shield
+            : "M16 2v4M8 2v4M3 10h18 M5 4h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z";
+    }
     // a game controller (after Lucide "gamepad-2", ISC licence): D-pad, two buttons
     out property <string> gamepad: "M6 11h4M8 9v4M15 12h.01M18 10h.01 M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z";
+}
+
+// One key you can choose: its name on the left, the key (or "Choose a key")
+// in a button on the right; while choosing, the button asks for a key.
+component KeyRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> key;
+    in property <bool> choosing;
+    callback pick();
+    spacing: 8px;
+    height: 36px;
+    Text { text: label; color: Theme.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; min-width: 40px; }
+    Rectangle {
+        // narrower in a narrow window
+        min-width: 112px;
+        preferred-width: 150px;
+        max-width: 150px;
+        horizontal-stretch: 0;
+        border-radius: 10px;
+        background: choosing ? Theme.error-bg : kta.has-hover ? Theme.tonal-hover : Theme.tonal;
+        border-width: 1px;
+        border-color: choosing ? Theme.accent : transparent;
+        kta := TouchArea { mouse-cursor: pointer; clicked => { pick(); } }
+        Text {
+            width: parent.width - 12px;
+            horizontal-alignment: center;
+            overflow: elide;
+            text: choosing ? "Press a key or mouse button…" : key == "" ? "Choose a key" : key;
+            color: choosing ? Theme.accent-text : key == "" ? Theme.muted : Theme.ink;
+            font-size: choosing ? 11px : 12px;
+            font-weight: 600;
+        }
+    }
 }
 
 component Avatar inherits Rectangle {
@@ -267,8 +559,11 @@ component Select inherits Rectangle {
                             clicked => {
                                 root.current-index = i;
                                 root.open = false;
-                                popup.close();
+                                // before close(): closing the popup ends this
+                                // handler, and nothing after it runs (the device
+                                // was shown but never picked)
                                 root.selected(i);
+                                popup.close();
                             }
                         }
                         HorizontalLayout {
@@ -302,7 +597,7 @@ component SoftButton inherits Rectangle {
     height: 32px;
     width: row.preferred-width;
     border-radius: 8px;
-    background: active ? #55DCC826 : ta.pressed ? #474B66 : ta.has-hover ? Theme.tonal-hover : Theme.tonal;
+    background: active ? #55DCC826 : ta.pressed ? Theme.tonal-pressed : ta.has-hover ? Theme.tonal-hover : Theme.tonal;
     animate background { duration: 100ms; }
     accessible-role: button;
     accessible-label: text;
@@ -349,7 +644,7 @@ component ZrzurButton inherits Rectangle {
     callback clicked;
     height: 42px;
     border-radius: 10px;
-    background: ta.pressed ? #474B66 : ta.has-hover && enabled ? Theme.tonal-hover : Theme.tonal;
+    background: ta.pressed ? Theme.tonal-pressed : ta.has-hover && enabled ? Theme.tonal-hover : Theme.tonal;
     border-width: 1px;
     border-color: Theme.subtle;
     opacity: enabled ? 1 : 0.45;
@@ -410,7 +705,7 @@ component Toggle inherits Rectangle {
             height: 20px;
             y: (parent.height - self.height) / 2;
             border-radius: 10px;
-            background: checked ? Theme.accent : Theme.line;
+            background: checked ? Theme.accent : Theme.tonal-pressed;
             animate background { duration: 120ms; }
             Rectangle {
                 width: 16px;
@@ -580,6 +875,31 @@ component Chip inherits Rectangle {
 }
 
 // Choose one of a few (Off, Standard, Strong)
+// One choice inside a Segmented or a CornerPicker
+component SegButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    min-width: 0;
+    border-radius: 7px;
+    background: active ? Theme.accent : seg.has-hover ? Theme.hover : transparent;
+    animate background { duration: 140ms; }
+    accessible-role: button;
+    accessible-label: text;
+    accessible-checked: active;
+    seg := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Text {
+        // a narrow window shortens the words instead of overflowing
+        width: parent.width - 6px;
+        text: root.text;
+        color: root.active ? white : Theme.sec;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+}
+
 component Segmented inherits Rectangle {
     in property <[string]> options;
     in property <int> selected;
@@ -592,20 +912,35 @@ component Segmented inherits Rectangle {
     HorizontalLayout {
         padding: 3px;
         spacing: 3px;
-        for o[i] in root.options: Rectangle {
-            border-radius: 7px;
-            background: i == root.selected ? Theme.accent : seg.has-hover ? Theme.hover : transparent;
-            animate background { duration: 140ms; }
-            accessible-role: button;
-            accessible-label: o;
-            accessible-checked: i == root.selected;
-            seg := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
-            Text {
-                text: o;
-                color: i == root.selected ? white : Theme.sec;
-                font-size: 12px;
-                font-weight: i == root.selected ? 600 : 500;
-            }
+        for o[i] in root.options: SegButton {
+            horizontal-stretch: 1;
+            text: o;
+            active: i == root.selected;
+            clicked => { root.picked(i); }
+        }
+    }
+}
+
+// The overlay's corner, laid out as the corners it stands for:
+// 0 top left, 1 top right, 2 bottom left, 3 bottom right
+component CornerPicker inherits Rectangle {
+    in property <int> selected;
+    callback picked(int);
+    height: 62px;
+    border-radius: 10px;
+    background: Theme.input;
+    border-width: 1px;
+    border-color: Theme.field-border;
+    GridLayout {
+        padding: 3px;
+        spacing: 3px;
+        Row {
+            SegButton { text: "Top left"; active: root.selected == 0; clicked => { root.picked(0); } }
+            SegButton { text: "Top right"; active: root.selected == 1; clicked => { root.picked(1); } }
+        }
+        Row {
+            SegButton { text: "Bottom left"; active: root.selected == 2; clicked => { root.picked(2); } }
+            SegButton { text: "Bottom right"; active: root.selected == 3; clicked => { root.picked(3); } }
         }
     }
 }
@@ -650,12 +985,13 @@ component PersonRow inherits Rectangle {
                 overflow: elide;
                 horizontal-stretch: 1;
             }
+            if person.live: LiveBadge { y: 11.5px; }
             if person.me: Rectangle {
                 y: 11px;
                 width: you.preferred-width + 10px;
                 height: 16px;
                 border-radius: 4px;
-                background: #33364C;
+                background: Theme.tonal;
                 you := Text { text: "you"; color: Theme.sec; font-size: 10px; }
             }
             if person.silenced: Icon { y: 11px; commands: Icons.speaker-off; tint: Theme.error; width: 16px; height: 16px; }
@@ -701,10 +1037,18 @@ component PersonRow inherits Rectangle {
 component ListRow inherits Rectangle {
     in property <Row> item;
     callback clicked(Row);
+    // show only this server, or all of them again ("")
+    callback focus-only(string);
     height: item.kind == 3 ? 28px : item.kind == 2 ? 26px : item.kind == 0 ? 36px : 32px;
-    border-radius: 6px;
-    background: (item.kind == 1 || item.kind == 4) && item.active ? Theme.selected
-        : (item.kind != 2 && item.kind != 3) && ta.has-hover ? Theme.hover : transparent;
+    border-radius: 8px;
+    // the mouse is on the row, or on its own button: one hover for both, so
+    // the button does not vanish (and the row shake) as the mouse reaches it
+    property <bool> on-button;
+    property <bool> hot: ta.has-hover || on-button;
+    background: (item.kind == 1 || item.kind == 4) && item.active ? Theme.live-soft
+        : (item.kind != 2 && item.kind != 3) && ta.pressed ? Theme.pressed
+        : (item.kind != 2 && item.kind != 3) && hot ? Theme.hover : transparent;
+    animate background { duration: 90ms; }
     accessible-role: button;
     accessible-label: item.name;
     ta := TouchArea {
@@ -717,10 +1061,18 @@ component ListRow inherits Rectangle {
         x: 4px;
         y: 12px;
         text: item.name;
-        color: Theme.muted;
+        color: item.focus ? Theme.accent-text : Theme.muted;
         font-size: 11px;
         font-weight: 700;
         letter-spacing: 0.4px;
+    }
+    if item.kind == 3 && item.focus: LinkButton {
+        x: parent.width - self.width - 6px;
+        y: 11px;
+        text: "Show all";
+        font-size: 11px;
+        font-weight: 600;
+        clicked => { root.focus-only(""); }
     }
     // server
     if item.kind == 0: HorizontalLayout {
@@ -744,23 +1096,60 @@ component ListRow inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        if item.count > 0: Text {
-            text: item.count + " in voice";
-            color: Theme.live;
-            font-size: 11px;
-            vertical-alignment: center;
+        // people talking here now: a small teal pill
+        if item.count > 0: Rectangle {
+            y: (36px - self.height) / 2;
+            height: 18px;
+            width: voice-count.preferred-width + 20px;
+            border-radius: 9px;
+            background: Theme.live-soft;
+            accessible-role: text;
+            accessible-label: item.count + " in voice";
+            Rectangle {
+                x: 7px;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.live;
+            }
+            voice-count := Text {
+                x: 16px;
+                text: item.count + " in voice";
+                color: Theme.live;
+                font-size: 10.5px;
+                font-weight: 600;
+            }
         }
+        // your call is in this server
+        if item.active: Rectangle {
+            y: (36px - self.height) / 2;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: Theme.live-soft;
+            Icon { width: 11px; height: 11px; commands: Icons.speaker; tint: Theme.live; }
+        }
+        // a door into the server
         Icon {
             y: 10px;
             width: 16px;
             height: 16px;
-            commands: item.collapsed ? Icons.chevron-side : Icons.chevron;
-            tint: Theme.muted;
+            commands: Icons.chevron-side;
+            tint: root.hot ? Theme.ink : Theme.muted;
         }
+    }
+    // the room you are in: a teal bar on its edge
+    if (item.kind == 1 || item.kind == 4) && item.active: Rectangle {
+        x: 0;
+        y: 7px;
+        width: 3px;
+        height: parent.height - 14px;
+        border-radius: 1.5px;
+        background: Theme.live;
     }
     // voice channel
     if item.kind == 1: HorizontalLayout {
-        padding-left: 36px;
+        padding-left: 10px;
         padding-right: 8px;
         spacing: 8px;
         Icon {
@@ -772,7 +1161,7 @@ component ListRow inherits Rectangle {
         }
         Text {
             text: item.name;
-            color: item.locked ? #6E7390 : item.active || ta.has-hover ? Theme.ink : Theme.sec;
+            color: item.locked ? #6E7390 : item.active || root.hot ? Theme.ink : Theme.sec;
             font-size: 13px;
             font-weight: item.active ? 600 : 400;
             vertical-alignment: center;
@@ -802,7 +1191,7 @@ component ListRow inherits Rectangle {
     }
     // someone in a channel
     if item.kind == 2: HorizontalLayout {
-        padding-left: 58px;
+        padding-left: 34px;
         padding-right: 8px;
         spacing: 6px;
         Avatar {
@@ -821,6 +1210,7 @@ component ListRow inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
+        if item.live: LiveBadge { y: 6.25px; scale: 0.9; }
         if item.muted && !item.deafened: Icon { y: 6px; commands: Icons.mic-off; tint: Theme.error; width: 14px; height: 14px; }
         if item.deafened: Icon { y: 6px; commands: Icons.head-off; tint: Theme.error; width: 14px; height: 14px; }
     }
@@ -838,7 +1228,7 @@ component ListRow inherits Rectangle {
         }
         Text {
             text: item.name;
-            color: item.active || ta.has-hover ? Theme.ink : Theme.sec;
+            color: item.active || root.hot ? Theme.ink : Theme.sec;
             font-size: 13px;
             vertical-alignment: center;
             overflow: elide;
@@ -969,7 +1359,975 @@ component TitleStrip inherits Rectangle {
         WindowButton { tip: "Minimize"; clicked => { root.minimize(); } }
         WindowButton { close: true; tip: "Close to the tray"; clicked => { root.close(); } }
     }
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.subtle; }
+}
+
+// A picture from the window's list, or a quiet box while it loads
+component ChatPicture inherits Rectangle {
+    in property <int> pic: -1;
+    property <image> img: pic >= 0 ? Pictures.list[pic] : @image-url("");
+    background: img.width > 0 ? transparent : Theme.composer;
+    if img.width > 0: Image {
+        width: parent.width;
+        height: parent.height;
+        source: img;
+        image-fit: fill;
+        image-rendering: smooth;
+    }
+}
+
+// An emoji: Twemoji (or the server's own) once it came, the letter before
+component Emoji inherits Rectangle {
+    in property <int> pic: -1;
+    in property <string> glyph;
+    in property <length> size: 18px;
+    property <image> img: pic >= 0 ? Pictures.list[pic] : @image-url("");
+    width: size;
+    height: size;
+    if img.width > 0: Image {
+        width: size;
+        height: size;
+        source: img;
+        image-fit: contain;
+        image-rendering: smooth;
+    }
+    if img.width == 0: Text {
+        text: glyph;
+        font-size: size * 0.8;
+        color: Theme.ink;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+// A file in a message: a picture as large as it fits (opened when
+// clicked), anything else as a card with its name, size and a download
+component ChatFileView inherits VerticalLayout {
+    in property <ChatFile> file;
+    callback open(string);
+    if file.kind == 0: HorizontalLayout {
+        Rectangle {
+            horizontal-stretch: 1;
+            max-width: file.w;
+            height: file.w > 0 ? self.width * file.h / file.w : 120px;
+            border-radius: 10px;
+            clip: true;
+            ChatPicture { pic: file.pic; }
+            pta := TouchArea { mouse-cursor: pointer; clicked => { root.open(file.url); } }
+            accessible-role: image;
+            accessible-label: file.name;
+        }
+        Rectangle { horizontal-stretch: 0; }
+    }
+    if file.kind != 0: HorizontalLayout {
+        Rectangle {
+            horizontal-stretch: 1;
+            max-width: 420px;
+            height: 58px;
+            border-radius: 12px;
+            background: fta.has-hover ? Theme.box-hover : Theme.box;
+            border-width: 1px;
+            border-color: Theme.box-border;
+            accessible-role: button;
+            accessible-label: "Download " + file.name;
+            accessible-action-default => { root.open(file.url); }
+            fta := TouchArea { mouse-cursor: pointer; clicked => { root.open(file.url); } }
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 10px;
+                Rectangle {
+                    width: 38px;
+                    height: 38px;
+                    border-radius: 9px;
+                    background: Theme.tile;
+                    Icon {
+                        width: 20px;
+                        height: 20px;
+                        commands: file.kind == 1 || file.kind == 2 ? Icons.play : Icons.file;
+                        tint: Theme.accent-text;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: file.name;
+                        color: fta.has-hover ? Theme.link : Theme.ink;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text { text: file.size; color: Theme.muted; font-size: 11px; }
+                }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    width: 18px;
+                    height: 18px;
+                    commands: Icons.download;
+                    tint: fta.has-hover ? white : Theme.icon;
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 0; }
+    }
+}
+
+// The round play mark over a video's picture
+component PlayBadge inherits Rectangle {
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: #000000A0;
+    Icon { width: 22px; height: 22px; commands: Icons.play; tint: white; stroke-width: 1.8px; }
+}
+
+// A link preview: the site's colour on the side, site, title (a link),
+// description, its picture large below or small beside; videos open on
+// their site
+component ChatEmbedView inherits VerticalLayout {
+    in property <ChatEmbed> embed;
+    callback open(string);
+    callback link(string);
+    property <bool> words: embed.site != "" || embed.title != "" || embed.has-description;
+    // only a picture (a link to one, a GIF): drawn like a file's
+    if !words && embed.pic >= 0: HorizontalLayout {
+        Rectangle {
+            horizontal-stretch: 1;
+            max-width: embed.w;
+            height: embed.w > 0 ? self.width * embed.h / embed.w : 120px;
+            border-radius: 10px;
+            clip: true;
+            ChatPicture { pic: embed.pic; }
+            TouchArea { mouse-cursor: pointer; clicked => { root.open(embed.url); } }
+            if embed.video: PlayBadge { }
+        }
+        Rectangle { horizontal-stretch: 0; }
+    }
+    if words: HorizontalLayout {
+        Rectangle {
+            horizontal-stretch: 1;
+            max-width: 420px;
+            // as the Zrzur app's TextEmbed: a soft box, 14 px corners, the
+            // embed's own colour as a 2 px edge (none when it has none)
+            border-radius: 14px;
+            background: Theme.box;
+            border-width: 1px;
+            border-color: Theme.box-border;
+            clip: true;
+            if embed.has-colour: Rectangle {
+                x: 0;
+                width: 2px;
+                height: parent.height;
+                background: embed.colour;
+            }
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    if embed.site != "": Text {
+                        text: embed.site;
+                        color: Theme.chat-sec;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                    if embed.title != "": Text {
+                        text: embed.title;
+                        color: embed.url != "" ? (tta.has-hover ? #8DC0FF : Theme.link) : Theme.ink;
+                        font-size: 15px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        max-lines: 2;
+                        overflow: elide;
+                        tta := TouchArea {
+                            enabled: embed.url != "";
+                            mouse-cursor: pointer;
+                            clicked => { root.open(embed.url); }
+                        }
+                    }
+                    if embed.has-description: StyledText {
+                        text: embed.description;
+                        default-color: Theme.chat-sec;
+                        default-font-size: 14px;
+                        link-color: Theme.link;
+                        max-lines: 8;
+                        link-clicked(url) => { root.link(url); }
+                    }
+                    if embed.large && embed.pic >= 0: HorizontalLayout {
+                        padding-top: 6px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            max-width: embed.w;
+                            height: embed.w > 0 ? self.width * embed.h / embed.w : 120px;
+                            border-radius: 10px;
+                            clip: true;
+                            ChatPicture { pic: embed.pic; }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.open(embed.url); } }
+                            if embed.video: PlayBadge { }
+                        }
+                        Rectangle { horizontal-stretch: 0; }
+                    }
+                }
+                if !embed.large && embed.pic >= 0: VerticalLayout {
+                    alignment: start;
+                    Rectangle {
+                        width: 64px;
+                        height: 64px;
+                        border-radius: 6px;
+                        clip: true;
+                        ChatPicture { pic: embed.pic; }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.open(embed.url); } }
+                    }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 0; }
+    }
+}
+
+// Reactions: chips in rows (Slint has no wrapping layout: placed by hand);
+// yours in the accent colour; the last chip adds one (the quick ones)
+component ChatReactions inherits Rectangle {
+    in property <[ChatReact]> reacts;
+    in property <bool> can-react;
+    in property <bool> show-add;
+    callback react(string);
+    callback add();
+    // the app's chips: 28 px high, 8 px corners, 4 px apart
+    property <length> step: 62px;
+    property <int> per-row: max(1, floor((self.width + 4px) / step));
+    property <int> n: reacts.length + (show-add ? 1 : 0);
+    height: max(1, ceil(n / per-row)) * 32px - 4px;
+    for r[i] in reacts: Rectangle {
+        x: mod(i, per-row) * step;
+        y: floor(i / per-row) * 32px;
+        width: 58px;
+        height: 28px;
+        border-radius: 8px;
+        background: r.mine ? Theme.react-mine : rta.has-hover && can-react ? Theme.react-hover : Theme.react;
+        animate background { duration: 90ms; }
+        border-width: 1px;
+        border-color: r.mine ? Theme.accent : transparent;
+        accessible-role: button;
+        accessible-label: r.glyph + " " + r.count;
+        accessible-action-default => { if can-react { root.react(r.key); } }
+        rta := TouchArea {
+            enabled: can-react;
+            mouse-cursor: pointer;
+            clicked => { root.react(r.key); }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+            Emoji { y: 5px; pic: r.pic; glyph: r.glyph; size: 18px; }
+            Text {
+                text: r.count;
+                color: r.mine ? Theme.accent-text : Theme.chat-sec;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if show-add: Rectangle {
+        x: mod(reacts.length, per-row) * step;
+        y: floor(reacts.length / per-row) * 32px;
+        width: 36px;
+        height: 28px;
+        border-radius: 8px;
+        background: ata.has-hover ? Theme.react-hover : Theme.react;
+        accessible-role: button;
+        accessible-label: "Add a reaction";
+        accessible-action-default => { root.add(); }
+        ata := TouchArea { mouse-cursor: pointer; clicked => { root.add(); } }
+        Icon { width: 17px; height: 17px; commands: Icons.smile; tint: ata.has-hover ? white : Theme.icon; }
+    }
+}
+
+// A small button of the message toolbar
+component ToolButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tip;
+    // red: deleting (armed: the next click deletes)
+    in property <bool> danger;
+    in property <bool> armed;
+    callback clicked;
+    // Shift held: delete without the second click (as in the Zrzur app)
+    callback shift-clicked;
+    width: 30px;
+    height: 28px;
+    border-radius: 6px;
+    background: armed ? Theme.danger-fill : tba.has-hover ? (danger ? Theme.error-bg : Theme.react-hover) : transparent;
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: tip;
+    accessible-action-default => { root.clicked(); }
+    tba := TouchArea {
+        mouse-cursor: pointer;
+        // Shift is read as the button goes down; the click comes on release
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.shift = e.modifiers.shift;
+            }
+        }
+        clicked => {
+            if root.shift && root.danger { root.shift-clicked(); } else { root.clicked(); }
+        }
+    }
+    property <bool> shift;
+    Icon {
+        width: 17px;
+        height: 17px;
+        commands: icon;
+        tint: armed ? white : danger && tba.has-hover ? Theme.error : tba.has-hover ? white : Theme.icon;
+    }
+}
+
+// One row of the chat (see ChatLine)
+// An option in the command bar: raspberry while written, teal once filled
+component BarChip inherits Rectangle {
+    in property <CommandChip> chip;
+    callback clicked;
+    height: 24px;
+    width: ct.preferred-width + 18px;
+    border-radius: 12px;
+    background: chip.active ? #E0195F2E : chip.filled ? Theme.live-soft : ta.has-hover ? Theme.tonal-hover : Theme.tonal;
+    border-width: chip.active ? 1px : 0px;
+    border-color: #E0195F99;
+    accessible-role: button;
+    accessible-label: chip.name;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    ct := Text {
+        text: chip.name;
+        color: chip.active ? Theme.accent-text : chip.filled ? Theme.live : Theme.ink;
+        font-size: 11.5px;
+        font-weight: 600;
+    }
+}
+
+// A bot's button, as the Zrzur app draws them
+component BotButton inherits Rectangle {
+    in property <ChatButton> b;
+    callback use(string, string);
+    property <bool> off: b.disabled || b.busy;
+    height: 32px;
+    min-width: 32px;
+    border-radius: 8px;
+    background: b.style == 0 ? (ta.pressed ? #B0124F : ta.has-hover && !off ? Theme.accent-hover : Theme.accent)
+        : b.style == 2 ? (ta.pressed ? #3FB8A6 : ta.has-hover && !off ? #6BE3D1 : Theme.live)
+        : b.style == 3 ? (ta.pressed ? Theme.danger-fill-pressed : ta.has-hover && !off ? #C7626F : Theme.danger-fill)
+        : (ta.pressed ? Theme.tonal-pressed : ta.has-hover && !off ? Theme.tonal-hover : Theme.tonal);
+    opacity: b.disabled ? 0.45 : 1;
+    accessible-role: button;
+    accessible-label: b.label;
+    accessible-action-default => { if !off { use(b.id, b.url); } }
+    ta := TouchArea {
+        enabled: !off;
+        mouse-cursor: off ? default : pointer;
+        clicked => { root.use(b.id, b.url); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+        Text {
+            text: b.busy ? "…" : b.label;
+            color: b.style == 2 ? #0D0E16 : b.style == 0 || b.style == 3 ? white : Theme.ink;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if b.style == 4: Icon {
+            y: (parent.height - self.height) / 2;
+            width: 13px;
+            height: 13px;
+            commands: Icons.external;
+            tint: Theme.sec;
+        }
+    }
+}
+
+// One piece of what a bot put under its message
+component BotBlock inherits Rectangle {
+    in property <ChatBlock> block;
+    callback use(string, string);
+    callback open-select(string);
+    callback link(string);
+    background: block.boxed ? Theme.card : transparent;
+    border-top-left-radius: block.boxed && block.top ? 8px : 0px;
+    border-top-right-radius: block.boxed && block.top ? 8px : 0px;
+    border-bottom-left-radius: block.boxed && block.bottom ? 8px : 0px;
+    border-bottom-right-radius: block.boxed && block.bottom ? 8px : 0px;
+    VerticalLayout {
+        padding-left: block.boxed ? 14px : 0px;
+        padding-right: block.boxed ? 10px : 0px;
+        padding-top: block.boxed && block.top ? 10px : 3px;
+        padding-bottom: block.boxed && block.bottom ? 10px : 3px;
+        if block.kind == 1: StyledText {
+            text: block.text;
+            default-color: Theme.ink;
+            default-font-size: 14px;
+            link-color: Theme.link;
+            selectable: true;
+            selection-background-color: #E0195F77;
+            selection-foreground-color: white;
+            link-clicked(url) => { root.link(url); }
+        }
+        if block.kind == 0: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for b in block.buttons: BotButton {
+                b: b;
+                use(id, url) => { root.use(id, url); }
+            }
+        }
+        if block.kind == 2: Rectangle {
+            height: 40px;
+            border-radius: 8px;
+            background: sta.has-hover && !block.disabled ? Theme.tonal : Theme.input;
+            border-width: 1px;
+            border-color: sta.has-hover && !block.disabled ? Theme.field-hover : Theme.field-border;
+            opacity: block.disabled ? 0.5 : 1;
+            accessible-role: combobox;
+            accessible-label: block.select-text;
+            sta := TouchArea {
+                enabled: !block.disabled && !block.busy;
+                mouse-cursor: pointer;
+                clicked => { root.open-select(block.select-id); }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 10px;
+                spacing: 8px;
+                Text {
+                    text: block.busy ? "Sending…" : block.select-text;
+                    color: block.select-chosen ? Theme.ink : Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    width: 16px;
+                    height: 16px;
+                    commands: Icons.chevron;
+                    tint: Theme.sec;
+                }
+            }
+        }
+        if block.kind == 3: Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+    }
+    if block.boxed: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 3px;
+        height: parent.height;
+        background: block.has-accent ? block.accent : Theme.line;
+        border-top-left-radius: block.top ? 8px : 0px;
+        border-bottom-left-radius: block.bottom ? 8px : 0px;
+    }
+}
+
+component ChatRow inherits Rectangle {
+    in property <ChatLine> line;
+    in property <bool> can-react;
+    in property <bool> can-send;
+    in property <[ChatReact]> quick;
+    callback link(string, string);
+    callback reply(string);
+    callback react(string, string);
+    callback retry(string);
+    callback discard(string);
+    callback open-file(string);
+    callback older();
+    // a bot's button pressed (id, url) or its menu opened (id)
+    callback use-component(string, string, string);
+    callback open-select(string, string);
+    // your own message: change its words; yours or (with Manage Messages)
+    // anyone's: delete it
+    in property <bool> can-manage;
+    in property <bool> editing;
+    callback edit(string);
+    callback delete(string);
+    property <bool> picking;
+    property <bool> copied;
+    // Delete was pressed once: the next press deletes
+    property <bool> arming;
+    property <bool> live: line.kind == 0 && !line.sending && !line.failed && !line.ephemeral;
+    background: line.kind == 0 && editing ? Theme.mention-bg
+        : line.kind == 0 && line.mentioned ? (ta.has-hover ? Theme.mention-hover : Theme.mention-bg)
+        : (line.kind == 0 || line.kind == 3) && ta.has-hover ? Theme.chat-hover : transparent;
+    // the words copied (never shown)
+    copier := TextInput {
+        x: 0;
+        y: 0;
+        width: 0px;
+        height: 0px;
+        visible: false;
+        read-only: true;
+        single-line: false;
+        text: line.plain;
+    }
+    ta := TouchArea {
+        changed has-hover => { if !self.has-hover { root.picking = false; root.arming = false; } }
+        VerticalLayout {
+            padding-top: line.kind == 0 && line.head ? 14px : line.kind == 3 ? 4px : 0px;
+            padding-bottom: line.kind == 0 || line.kind == 3 ? 2px : 0px;
+            // the day's line
+            if line.kind == 1: Rectangle {
+                height: 40px;
+                // a line on each side of the day
+                property <length> gap: day-text.preferred-width + 20px;
+                Rectangle { x: 14px; y: 24px; width: (parent.width - gap) / 2 - 14px; height: 1px; background: Theme.chat-line; }
+                Rectangle { x: (parent.width + gap) / 2; y: 24px; width: (parent.width - gap) / 2 - 14px; height: 1px; background: Theme.chat-line; }
+                day-text := Text {
+                    x: (parent.width - self.width) / 2;
+                    y: 16px;
+                    height: 16px;
+                    text: line.label;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            // where the messages you have not read start
+            if line.kind == 2: Rectangle {
+                height: 22px;
+                Rectangle { x: 14px; y: 11px; width: parent.width - 28px; height: 1px; background: Theme.accent; }
+                Rectangle {
+                    x: parent.width - self.width - 14px;
+                    y: 3px;
+                    width: new-text.preferred-width + 10px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: Theme.accent;
+                    new-text := Text { text: "NEW"; color: white; font-size: 10px; font-weight: 800; letter-spacing: 0.4px; }
+                }
+            }
+            // the start of the chat, or a way to the older messages
+            if line.kind == 4 && line.head: VerticalLayout {
+                padding: 16px;
+                padding-top: 20px;
+                spacing: 6px;
+                Rectangle {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 24px;
+                    background: Theme.tile;
+                    Icon { width: 24px; height: 24px; commands: Icons.chat; tint: Theme.accent-text; }
+                }
+                Text {
+                    text: line.label;
+                    color: Theme.ink;
+                    font-size: 15px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Messages written here show for everyone in the room.";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+            if line.kind == 4 && !line.head: HorizontalLayout {
+                padding: 12px;
+                alignment: center;
+                LinkButton {
+                    text: line.label + " Open them";
+                    font-size: 12px;
+                    clicked => { root.older(); }
+                }
+            }
+            // "Sara joined the server"
+            if line.kind == 3: HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                Rectangle {
+                    width: 32px;
+                    Icon {
+                        y: 1px;
+                        width: 16px;
+                        height: 16px;
+                        commands: Icons.system(line.sys-icon);
+                        tint: line.sys-tone == 1 ? Theme.error : line.sys-tone == 2 ? Theme.warning
+                            : line.sys-tone == 3 ? Theme.live : line.sys-tone == 4 ? Theme.muted : Theme.accent-text;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: line.label;
+                    color: Theme.chat-sec;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: line.rtl ? right : left;
+                }
+                Text {
+                    text: ta.has-hover ? line.time : line.clock;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    horizontal-stretch: 0;
+                }
+            }
+            // what this message answers: an elbow from the picture's column
+            if line.kind == 0 && line.reply: Rectangle {
+                height: 22px;
+                Path {
+                    x: 27px;
+                    y: 11px;
+                    width: 24px;
+                    height: 12px;
+                    viewbox-width: 24;
+                    viewbox-height: 12;
+                    commands: "M 1 12 L 1 7 Q 1 1 7 1 L 24 1";
+                    stroke: Theme.elbow;
+                    stroke-width: 2px;
+                    fill: transparent;
+                }
+                HorizontalLayout {
+                    x: 54px;
+                    width: parent.width - 66px;
+                    spacing: 5px;
+                    if !line.reply-missing: Avatar {
+                        y: (parent.height - self.height) / 2;
+                        size: 14px;
+                        gap: transparent;
+                        initial: line.reply-initial;
+                        tint: line.reply-tint;
+                        pic: line.reply-pic;
+                    }
+                    if !line.reply-missing: Text {
+                        text: line.reply-author;
+                        color: line.reply-color;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 0;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: line.reply-text;
+                        color: Theme.chat-sec;
+                        font-size: 12px;
+                        font-italic: line.reply-missing;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            if line.kind == 0: HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                // the picture on the first of a group, the time on the others
+                Rectangle {
+                    width: 32px;
+                    if line.head: Avatar {
+                        x: -3px;
+                        y: -1px;
+                        size: 32px;
+                        gap: transparent;
+                        initial: line.initial;
+                        tint: line.tint;
+                        pic: line.pic;
+                    }
+                    if !line.head && ta.has-hover: Text {
+                        y: 4px;
+                        width: parent.width;
+                        text: line.clock;
+                        color: Theme.muted;
+                        font-size: 10px;
+                        horizontal-alignment: center;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    if line.head: HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: line.author;
+                            color: line.name-color;
+                            font-size: 14px;
+                            font-weight: 600;
+                            overflow: elide;
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
+                        }
+                        if line.bot: Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: bot-text.preferred-width + 8px;
+                            height: 15px;
+                            border-radius: 4px;
+                            background: Theme.accent;
+                            bot-text := Text { text: "BOT"; color: white; font-size: 9px; font-weight: 800; }
+                        }
+                        Text {
+                            text: line.time;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+                    if line.has-body: StyledText {
+                        text: line.body;
+                        default-color: line.failed ? Theme.error : line.sending ? Theme.muted : Theme.ink;
+                        default-font-size: line.big ? 36px : 14px;
+                        link-color: Theme.link;
+                        horizontal-alignment: line.rtl ? right : left;
+                        selectable: true;
+                        selection-background-color: #E0195F77;
+                        selection-foreground-color: white;
+                        accessible-role: text;
+                        accessible-label: line.author + ": " + line.plain;
+                        link-clicked(url) => { root.link(line.id, url); }
+                    }
+                    for f in line.files: ChatFileView {
+                        file: f;
+                        open(url) => { root.open-file(url); }
+                    }
+                    for e in line.embeds: ChatEmbedView {
+                        embed: e;
+                        open(url) => { root.open-file(url); }
+                        link(url) => { root.link(line.id, url); }
+                    }
+                    if line.blocks.length > 0: VerticalLayout {
+                        spacing: 0px;
+                        padding-top: 2px;
+                        for bk in line.blocks: BotBlock {
+                            block: bk;
+                            use(id, url) => { root.use-component(line.id, id, url); }
+                            open-select(id) => { root.open-select(line.id, id); }
+                            link(url) => { root.link(line.id, url); }
+                        }
+                    }
+                    if line.reacts.length > 0: ChatReactions {
+                        reacts: line.reacts;
+                        can-react: root.can-react && root.live;
+                        show-add: root.can-react && root.live && ta.has-hover;
+                        react(key) => { root.react(line.id, key); }
+                        add => { root.picking = !root.picking; }
+                    }
+                    // a bot's answer to your command, for you alone
+                    if line.ephemeral: HorizontalLayout {
+                        spacing: 6px;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            width: 13px;
+                            height: 13px;
+                            commands: Icons.eye;
+                            tint: Theme.chat-sec;
+                        }
+                        Text {
+                            text: "Only you can see this";
+                            color: Theme.chat-sec;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Text { text: "·"; color: Theme.chat-sec; font-size: 12px; vertical-alignment: center; }
+                        LinkButton { text: "Dismiss"; font-size: 12px; clicked => { root.delete(line.id); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if line.failed: HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Not sent."; color: Theme.error; font-size: 12px; }
+                        LinkButton { text: "Send again"; font-size: 12px; clicked => { root.retry(line.id); } }
+                        LinkButton { text: "Delete"; font-size: 12px; clicked => { root.discard(line.id); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+        // what you can do with a message: react, answer, copy
+        if root.live && (ta.has-hover || root.picking): Rectangle {
+            x: parent.width - self.width - 10px;
+            y: (line.head ? 14px : 0px) - 17px;
+            width: tools.preferred-width;
+            height: 34px;
+            border-radius: 9px;
+            background: Theme.menu;
+            border-width: 1px;
+            border-color: Theme.composer-border;
+            drop-shadow-blur: 12px;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-color: #000000A0;
+            tools := HorizontalLayout {
+                padding: 3px;
+                spacing: 1px;
+                if root.picking: HorizontalLayout {
+                    spacing: 1px;
+                    for q in root.quick: Rectangle {
+                        width: 30px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: qta.has-hover ? Theme.react-hover : transparent;
+                        accessible-role: button;
+                        accessible-label: "React " + q.glyph;
+                        qta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.picking = false;
+                                root.react(line.id, q.key);
+                            }
+                        }
+                        Emoji { pic: q.pic; glyph: q.glyph; size: 20px; }
+                    }
+                }
+                if root.can-react: ToolButton {
+                    icon: Icons.smile;
+                    tip: "Add a reaction";
+                    clicked => { root.picking = !root.picking; }
+                }
+                if root.can-send && !root.picking: ToolButton {
+                    icon: Icons.reply;
+                    tip: "Reply";
+                    clicked => { root.reply(line.id); }
+                }
+                if line.mine && line.has-body && !root.picking && !root.arming: ToolButton {
+                    icon: Icons.pencil;
+                    tip: "Edit";
+                    clicked => { root.edit(line.id); }
+                }
+                if line.plain != "" && !root.picking && !root.arming: ToolButton {
+                    icon: root.copied ? Icons.check : Icons.copy;
+                    tip: "Copy text";
+                    clicked => {
+                        copier.select-all();
+                        copier.copy();
+                        copier.clear-selection();
+                        root.copied = true;
+                        copied-timer.running = true;
+                    }
+                }
+                if (line.mine || root.can-manage) && !root.picking && root.arming: Rectangle {
+                    width: ask.preferred-width + 14px;
+                    ask := Text {
+                        text: "Delete?";
+                        color: Theme.error;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                }
+                if (line.mine || root.can-manage) && !root.picking: ToolButton {
+                    icon: Icons.trash;
+                    danger: true;
+                    armed: root.arming;
+                    tip: root.arming ? "Delete for everyone" : "Delete (hold Shift to skip asking)";
+                    clicked => {
+                        if root.arming {
+                            root.arming = false;
+                            root.delete(line.id);
+                        } else {
+                            root.arming = true;
+                            arm-timer.running = true;
+                        }
+                    }
+                    shift-clicked => { root.delete(line.id); }
+                }
+            }
+        }
+    }
+    arm-timer := Timer {
+        interval: 3s;
+        running: false;
+        triggered => {
+            root.arming = false;
+            self.running = false;
+        }
+    }
+    // the line on the side of a message that names you (or that you edit)
+    if line.kind == 0 && (line.mentioned || editing): Rectangle {
+        x: 0;
+        y: 0;
+        width: 2px;
+        height: parent.height;
+        background: Theme.mention-bar;
+    }
+    copied-timer := Timer {
+        interval: 1.2s;
+        running: false;
+        triggered => {
+            root.copied = false;
+            self.running = false;
+        }
+    }
+}
+
+// Share your screen: a full-width button in the room card, the same
+// shape as the chat button under it. Off: neutral grey. Live: a calm red
+// tint, a red dot, the quality and a Stop pill.
+component ShareButton inherits Rectangle {
+    in property <bool> sharing;
+    in property <bool> busy;
+    in property <string> quality;
+    callback clicked();
+    height: 40px;
+    border-radius: 10px;
+    background: sharing ? (ta.has-hover ? #E0195F33 : #E0195F24)
+        : ta.pressed ? #FFFFFF1A : ta.has-hover ? #FFFFFF12 : #FFFFFF0A;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: sharing ? "You are live at " + quality + ". Stop sharing" : "Share your screen";
+    accessible-action-default => { if !busy { clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: busy ? wait : pointer;
+        enabled: !busy;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 7px;
+        spacing: 10px;
+        if !sharing: Icon {
+            y: (parent.height - self.height) / 2;
+            width: 17px;
+            height: 17px;
+            commands: Icons.screen;
+            tint: ta.has-hover ? Theme.ink : Theme.sec;
+        }
+        if sharing: Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: #FF4F8B;
+        }
+        Text {
+            text: busy && !sharing ? "Starting…" : busy ? "Stopping…"
+                : sharing ? (quality != "" ? "Live · " + quality : "Live") : "Share screen";
+            color: sharing ? #FFD6E4 : ta.has-hover ? Theme.ink : Theme.sec;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if sharing: Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 26px;
+            width: stop-text.preferred-width + 20px;
+            border-radius: 7px;
+            background: ta.has-hover ? #E0195F : #E0195FB3;
+            stop-text := Text {
+                text: "Stop";
+                color: white;
+                font-size: 12px;
+                font-weight: 700;
+            }
+        }
+    }
 }
 
 export component AppWindow inherits Window {
@@ -977,15 +2335,34 @@ export component AppWindow inherits Window {
     // close. Slint sets the frame from this on every update, so the window
     // hook alone is not enough.
     in property <bool> frameless;
+    // out at a screen edge from the side button (dock.rs): an arrow puts
+    // it back
+    in property <bool> docked;
+    // 0 right, 1 left, 2 top (which way the arrow points)
+    in property <int> dock-side;
+    callback tuck();
+    // bumped to put the cursor in the message box
+    in-out property <int> chat-focus-tick;
     no-frame: frameless;
     title: "Zrzur Voice";
     icon: @image-url("../assets/icon.png");
-    preferred-width: 340px;
-    preferred-height: 560px;
-    min-width: 300px;
-    min-height: 420px;
+    preferred-width: 300px;
+    preferred-height: 470px;
+    // people pick their own size by dragging an edge; it is kept
+    min-width: 260px;
+    min-height: 380px;
+    max-width: 900px;
+    max-height: 1400px;
     background: Theme.bg;
     default-font-size: 13px;
+    // Windows has no system frame here: our own edges resize the window.
+    // Directions as winit's ResizeDirection: 0 E, 1 N, 2 NE, 3 NW, 4 S,
+    // 5 SE, 6 SW, 7 W.
+    callback resize-window(int);
+    // the size the person left the window at, to open the same next time
+    callback window-size(length, length);
+    changed width => { window-size(self.width, self.height); }
+    changed height => { window-size(self.width, self.height); }
 
     // "login", "mfa", "main", "settings"
     in-out property <string> page: "login";
@@ -1014,10 +2391,114 @@ export component AppWindow inherits Window {
     in property <string> call-state;
     in property <[Person]> people;
     in property <[Row]> rows;
+    // the chat of the call (proposal 0004): an entry on the rooms page,
+    // and its own page
+    in property <bool> chat-shown;
+    in property <bool> chat-page;
+    in property <string> chat-title;
+    in property <string> chat-subtitle;
+    // 0 a text channel, 1 a voice room's own chat, 2 a direct message, 3 a group
+    in property <int> chat-kind;
+    in property <string> chat-note;
+    in property <bool> chat-can-send;
+    in property <bool> chat-can-react;
+    in property <string> chat-placeholder;
+    in property <int> chat-unread;
+    in property <string> chat-preview;
+    in property <bool> chat-preview-rtl;
+    // the name of whom you answer ("" when not answering)
+    in property <string> chat-replying;
+    in property <[ChatLine]> chat-lines;
+    in property <[ChatReact]> chat-quick;
+    // false: not sent (too long), the text stays in the field
+    callback chat-send(string) -> bool;
+    callback chat-retry(string);
+    callback chat-discard(string);
+    callback chat-enter();
+    callback chat-back();
+    callback chat-open-in-zrzur();
+    // a link in a message: (the message, the address)
+    callback chat-link(string, string);
+    callback chat-reply(string);
+    callback chat-reply-cancel();
+    callback chat-react(string, string);
+    callback chat-open-file(string);
+    // a bot's button (message, custom id, url) or select menu (message, custom id)
+    callback chat-component(string, string, string);
+    callback chat-select(string, string);
+    // a bot's select menu, open: its choices (filtered by the search)
+    in property <bool> chat-picker-open;
+    in property <string> chat-picker-title;
+    in property <bool> chat-picker-multi;
+    in property <string> chat-picker-note;
+    in property <bool> chat-picker-search-shown;
+    in property <[PickItem]> chat-picker-items;
+    in property <bool> chat-picker-can-confirm;
+    callback chat-picker-pick(string);
+    callback chat-picker-search(string);
+    callback chat-picker-confirm();
+    callback chat-picker-close();
+    // a bot's form
+    in property <bool> chat-modal-open;
+    in property <string> chat-modal-title;
+    in property <[FormField]> chat-modal-fields;
+    in property <string> chat-modal-error;
+    in property <bool> chat-modal-busy;
+    callback chat-modal-input(int, string);
+    callback chat-modal-check(int);
+    callback chat-modal-choose(int);
+    callback chat-modal-submit();
+    callback chat-modal-close();
+    // you may delete other people's messages here (Manage Messages)
+    in property <bool> chat-can-manage;
+    // the message you are changing ("" when none): the composer holds its
+    // words (put there when chat-edit-tick moves) and Enter saves them
+    in property <string> chat-editing;
+    in property <string> chat-edit-text;
+    in property <int> chat-edit-tick;
+    callback chat-edit(string);
+    // Up in an empty composer: your last message
+    callback chat-edit-last();
+    callback chat-edit-cancel();
+    callback chat-delete(string);
+    // "Sara is typing…" ("" when nobody is)
+    in property <string> chat-typing;
+    // the composer's words changed: the others see "typing", and `/`
+    // offers the bot commands (chat-hints; Up/Down pick, Tab or Enter take)
+    callback chat-draft(string);
+    in property <[CommandHint]> chat-hints;
+    // the list's heading; Enter takes a row (else Enter runs, Tab takes)
+    in property <string> chat-hints-title;
+    // the bar over the composer while a bot's command is written
+    in property <bool> chat-bar-shown;
+    in property <string> chat-bar-command;
+    in property <string> chat-bar-bot;
+    in property <string> chat-bar-info;
+    in property <[CommandChip]> chat-bar-required;
+    in property <[CommandChip]> chat-bar-optional;
+    in property <bool> chat-hints-enter: true;
+    in-out property <int> chat-hint-index;
+    // the side button (Settings) and its key
+    in property <bool> dock-on;
+    in property <bool> dock-autotuck: true;
+    in property <string> chat-label;
+    in property <string> share-key-label;
+    // screen share: 0 best, 1 smooth, 2 light; kept out of captures
+    in property <int> share-quality;
+    in property <bool> hide-from-capture: true;
+    callback focus-server(string);
+    // inside a server: its heading (an empty id on the list of servers)
+    in property <Row> server-head;
+    // a server's text channel: its chat opens
     in property <bool> muted;
     in property <bool> deafened;
     in property <bool> ptt;
     in property <string> ptt-label;
+    in property <string> mute-label;
+    in property <string> deafen-label;
+    in property <string> overlay-label;
+    // which key is being chosen: "ptt", "mute", "deafen", "overlay"
+    in property <string> binding-for;
     in property <bool> ptt-held;
     // what the voice server lets you do in this call
     in property <bool> can-speak: true;
@@ -1067,6 +2548,11 @@ export component AppWindow inherits Window {
     callback join(string);
     callback toggle-server(string);
     callback leave();
+    // your screen in the call: on ("1080p 60"), starting, and the button
+    in property <bool> sharing-me;
+    in property <bool> share-busy;
+    in property <string> share-label;
+    callback toggle-share();
     callback toggle-mute();
     callback toggle-deafen();
     callback volume(string, float);
@@ -1076,7 +2562,7 @@ export component AppWindow inherits Window {
     callback pick-input(int);
     callback pick-output(int);
     callback option(string, bool);
-    callback bind-ptt();
+    callback bind-key(string);
     callback sign-out();
 
     // ---------- start-up (the saved sign-in is read from the keychain) ----------
@@ -1339,18 +2825,32 @@ export component AppWindow inherits Window {
                 font-size: 11px;
                 vertical-alignment: center;
             }
+            if docked: IconButton {
+                y: 2px;
+                size: 30px;
+                glyph: 17px;
+                icon: dock-side == 1 ? Icons.chevron-back : dock-side == 2 ? Icons.chevron-up : Icons.chevron-side;
+                tip: "Tuck away (Esc)";
+                clicked => { tuck(); }
+            }
         }
 
-        // the call you are in
-        if in-call: VerticalLayout {
-            vertical-stretch: 0;
+        // the room you are in: alone on the page, as in the Zrzur app
+        if in-call && !chat-page: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+            alignment: start;
             padding: 10px;
-            padding-bottom: 4px;
+            padding-bottom: 8px;
             Rectangle {
                 border-radius: 14px;
-                background: Theme.card;
+                // connected: a faint teal light from the top, like a lit room
+                background: call-state == "Connected"
+                    ? @linear-gradient(180deg, #55DCC814 0%, #11121B 55%)
+                    : Theme.card;
                 border-width: 1px;
-                border-color: Theme.card-border;
+                border-color: call-state == "Connected" ? #55DCC82E : Theme.card-border;
+                animate border-color { duration: 200ms; }
                 VerticalLayout {
                     alignment: start;
                     padding: 10px;
@@ -1371,6 +2871,7 @@ export component AppWindow inherits Window {
                             text: call-state;
                             color: call-state == "Connected" ? Theme.live : Theme.accent-text;
                             font-size: 12px;
+                            vertical-alignment: center;
                         }
                     }
                     if call-place != "": HorizontalLayout {
@@ -1388,12 +2889,771 @@ export component AppWindow inherits Window {
                         volume-changed(id, v) => { volume(id, v); }
                         silence(id, on) => { root.silence(id, on); }
                     }
+                    // go live: your whole screen into the room. While on, a
+                    // red bar says so (the quality, and Stop)
+                    if call-state == "Connected": Rectangle { height: 8px; }
+                    if call-state == "Connected": ShareButton {
+                        sharing: sharing-me;
+                        busy: share-busy;
+                        quality: share-label;
+                        clicked => { toggle-share(); }
+                    }
+                    // the chat of the call: its last message, what you
+                    // have not read; opens the chat page
+                    if chat-shown: Rectangle { height: 6px; }
+                    if chat-shown: Rectangle {
+                        height: 54px;
+                        border-radius: 10px;
+                        background: eta.pressed ? #FFFFFF1A : eta.has-hover ? #FFFFFF12 : #FFFFFF0A;
+                        animate background { duration: 120ms; }
+                        accessible-role: button;
+                        accessible-label: "Open the chat " + chat-title;
+                        accessible-action-default => { chat-enter(); }
+                        eta := TouchArea { mouse-cursor: pointer; clicked => { chat-enter(); } }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 10px;
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: #FFFFFF0A;
+                                Icon {
+                                    width: 18px;
+                                    height: 18px;
+                                    commands: chat-kind == 0 ? Icons.hash : Icons.chat;
+                                    tint: chat-unread > 0 ? Theme.accent-text : Theme.sec;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: chat-kind == 0 ? chat-title : "Chat";
+                                    color: Theme.ink;
+                                    font-size: 13px;
+                                    font-weight: chat-unread > 0 ? 700 : 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: chat-preview;
+                                    color: chat-unread > 0 ? Theme.sec : Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                            }
+                            if chat-unread > 0: Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                height: 20px;
+                                width: max(20px, unread-text.preferred-width + 12px);
+                                border-radius: 10px;
+                                background: Theme.accent;
+                                accessible-role: text;
+                                accessible-label: "\{chat-unread} new messages";
+                                unread-text := Text {
+                                    text: chat-unread > 99 ? "99+" : "\{chat-unread}";
+                                    color: white;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                }
+                            }
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                width: 16px;
+                                height: 16px;
+                                commands: Icons.chevron-side;
+                                tint: eta.has-hover ? white : Theme.muted;
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+
+        // the chat page: the chat of the call, as the Zrzur app shows a
+        // channel (your bar stays below it)
+        if chat-page: Rectangle {
+            vertical-stretch: 1;
+            background: Theme.chat-bg;
+            VerticalLayout {
+                // the header: back, the chat's name and where it belongs
+                Rectangle {
+                    height: 50px;
+                    vertical-stretch: 0;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 6px;
+                        spacing: 4px;
+                        IconButton {
+                            y: (parent.height - self.height) / 2;
+                            size: 36px;
+                            glyph: 20px;
+                            icon: Icons.back;
+                            tip: "Back to the rooms";
+                            clicked => { chat-back(); }
+                        }
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            width: 18px;
+                            height: 18px;
+                            commands: chat-kind == 0 ? Icons.hash : chat-kind == 1 ? Icons.speaker : Icons.chat;
+                            tint: Theme.muted;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            padding-left: 2px;
+                            spacing: 1px;
+                            Text {
+                                text: chat-title;
+                                color: Theme.ink;
+                                font-size: 14px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                            if chat-subtitle != "": Text {
+                                text: chat-subtitle;
+                                color: Theme.muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                        IconButton {
+                            y: (parent.height - self.height) / 2;
+                            size: 34px;
+                            glyph: 18px;
+                            icon: Icons.external;
+                            tip: "Open in Zrzur";
+                            clicked => { chat-open-in-zrzur(); }
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.subtle; }
+                }
+                // the messages, newest at the bottom; they stay there
+                // unless you scrolled up to read
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 80px;
+                    clip: true;
+                    property <bool> stick: true;
+                    property <length> bottom: min(0px, flick.height - flick.content-height);
+                    flick := Flickable {
+                        content-width: self.width;
+                        content-height: msgs.preferred-height;
+                        flicked => { stick = self.content-y <= bottom + 8px; }
+                        changed content-height => { if stick { self.content-y = min(0px, self.height - self.content-height); } }
+                        changed height => { if stick { self.content-y = min(0px, self.height - self.content-height); } }
+                        msgs := VerticalLayout {
+                            width: flick.width;
+                            padding-bottom: 14px;
+                            for l in chat-lines: ChatRow {
+                                line: l;
+                                can-react: chat-can-react;
+                                can-send: chat-can-send;
+                                can-manage: chat-can-manage;
+                                editing: chat-editing != "" && chat-editing == l.id;
+                                edit(id) => { chat-edit(id); }
+                                delete(id) => { chat-delete(id); }
+                                quick: chat-quick;
+                                link(id, url) => { chat-link(id, url); }
+                                reply(id) => { chat-reply(id); }
+                                react(id, key) => { chat-react(id, key); }
+                                retry(id) => { chat-retry(id); }
+                                discard(id) => { chat-discard(id); }
+                                open-file(url) => { chat-open-file(url); }
+                                older => { chat-open-in-zrzur(); }
+                                use-component(id, cid, url) => { chat-component(id, cid, url); }
+                                open-select(id, cid) => { chat-select(id, cid); }
+                            }
+                        }
+                    }
+                    // loading, could not load, the owner's chat is hidden
+                    if chat-note != "" && chat-lines.length == 0: Text {
+                        x: 20px;
+                        width: parent.width - 40px;
+                        y: (parent.height - self.height) / 2;
+                        text: chat-note;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    if chat-note != "" && chat-lines.length > 0: Rectangle {
+                        x: 10px;
+                        y: 8px;
+                        width: parent.width - 20px;
+                        height: note-text.preferred-height + 14px;
+                        border-radius: 8px;
+                        background: #F3B96B1F;
+                        border-width: 1px;
+                        border-color: #F3B96B40;
+                        note-text := Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            text: chat-note;
+                            color: Theme.warning;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // "Sara is typing…": over the bottom edge, so the
+                    // messages never jump when it comes and goes
+                    if chat-typing != "": Rectangle {
+                        x: 10px;
+                        y: parent.height - self.height - (stick ? 0px : 30px);
+                        width: min(parent.width - 20px, typing-row.preferred-width + 16px);
+                        height: 22px;
+                        border-radius: 8px;
+                        background: #0D0E16E6;
+                        typing-row := HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 3px;
+                                alignment: center;
+                                for i in 3: Rectangle {
+                                    y: (22px - self.height) / 2 - (mod(animation-tick() / 1ms / 160 - i * 2, 6) < 2 ? 2px : 0px);
+                                    width: 5px;
+                                    height: 5px;
+                                    border-radius: 2.5px;
+                                    background: Theme.live;
+                                    opacity: mod(animation-tick() / 1ms / 160 - i * 2, 6) < 2 ? 1 : 0.45;
+                                }
+                            }
+                            Text {
+                                text: chat-typing;
+                                color: Theme.chat-sec;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    // scrolled up: the way back to the newest
+                    if !stick: Rectangle {
+                        x: 10px;
+                        y: parent.height - self.height;
+                        width: parent.width - 20px;
+                        height: 30px;
+                        border-radius: 8px;
+                        border-bottom-left-radius: 0px;
+                        border-bottom-right-radius: 0px;
+                        background: jta.has-hover ? Theme.tonal-hover : Theme.tonal;
+                        accessible-role: button;
+                        accessible-label: "Jump to present";
+                        jta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                flick.content-y = bottom;
+                                stick = true;
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text {
+                                text: "You're viewing older messages";
+                                color: Theme.chat-sec;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: "Jump to present";
+                                color: Theme.accent-text;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                            }
+                        }
+                    }
+                }
+                // write: Enter sends, Shift+Enter starts a new line
+                if chat-can-send: VerticalLayout {
+                    vertical-stretch: 0;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-bottom: 8px;
+                    spacing: 6px;
+                    // `/` typed: the commands that match, as the Zrzur app lists them
+                    if chat-hints.length > 0 && chat-editing == "": Rectangle {
+                        border-radius: 12px;
+                        background: Theme.menu;
+                        border-width: 1px;
+                        border-color: Theme.composer-border;
+                        drop-shadow-blur: 16px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-color: #00000090;
+                        VerticalLayout {
+                            padding: 4px;
+                            spacing: 1px;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                height: 22px;
+                                Text {
+                                    text: chat-hints-title;
+                                    color: Theme.muted;
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: chat-hints-enter ? "↑↓ · Enter" : "Tab";
+                                    color: Theme.muted;
+                                    font-size: 10px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 0;
+                                }
+                            }
+                            for h[i] in chat-hints: Rectangle {
+                                height: 40px;
+                                border-radius: 8px;
+                                background: i == chat-hint-index ? Theme.tonal-hover : hta.has-hover ? Theme.tonal : transparent;
+                                accessible-role: button;
+                                accessible-label: h.title + ", " + h.detail;
+                                hta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        composer.text = h.insert;
+                                        composer.focus();
+                                        composer.set-selection-offsets(composer.text.character-count * 4, composer.text.character-count * 4);
+                                        chat-draft(composer.text);
+                                    }
+                                }
+                                // the picked one: a raspberry mark at its edge
+                                if i == chat-hint-index: Rectangle {
+                                    x: 0;
+                                    y: 10px;
+                                    width: 3px;
+                                    height: parent.height - 20px;
+                                    border-radius: 2px;
+                                    background: Theme.accent;
+                                }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: h.title;
+                                            color: Theme.ink;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        if h.detail != "": Text {
+                                            text: h.detail;
+                                            color: Theme.chat-sec;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Text {
+                                        text: h.side;
+                                        color: h.side == "required" ? Theme.accent-text : Theme.muted;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.composer;
+                        border-width: 1px;
+                        border-color: composer.has-focus ? Theme.composer-focus : box-ta.has-hover ? Theme.field-hover : Theme.composer-border;
+                        animate border-color { duration: 120ms; }
+                        // a click anywhere on the box (its edges too) puts
+                        // the cursor in it at once
+                        box-ta := TouchArea {
+                            mouse-cursor: text;
+                            clicked => { composer.focus(); }
+                        }
+                        VerticalLayout {
+                            if chat-bar-shown && chat-editing == "": VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 6px;
+                                padding-top: 6px;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    height: 24px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: chat-bar-command;
+                                        color: Theme.ink;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 0;
+                                    }
+                                    Text {
+                                        text: chat-bar-bot;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Rectangle {
+                                        width: 56px;
+                                        border-radius: 6px;
+                                        background: bcta.has-hover ? Theme.tonal : transparent;
+                                        accessible-role: button;
+                                        accessible-label: "Cancel command";
+                                        bcta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                composer.text = "";
+                                                composer.focus();
+                                                chat-draft("");
+                                            }
+                                        }
+                                        Text { text: "Cancel"; color: Theme.muted; font-size: 11px; font-weight: 600; }
+                                    }
+                                }
+                                if chat-bar-required.length + chat-bar-optional.length > 0: HorizontalLayout {
+                                    height: 24px;
+                                    spacing: 5px;
+                                    alignment: start;
+                                    for c in chat-bar-required: BarChip {
+                                        chip: c;
+                                        clicked => {
+                                            composer.text = c.insert;
+                                            composer.focus();
+                                            composer.set-selection-offsets(composer.text.character-count * 4, composer.text.character-count * 4);
+                                            chat-draft(composer.text);
+                                        }
+                                    }
+                                    if chat-bar-required.length > 0 && chat-bar-optional.length > 0: Rectangle {
+                                        width: 1px;
+                                        background: Theme.line;
+                                    }
+                                    if chat-bar-optional.length > 0: Text {
+                                        text: "optional";
+                                        color: Theme.muted;
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    for c in chat-bar-optional: BarChip {
+                                        chip: c;
+                                        clicked => {
+                                            composer.text = c.insert;
+                                            composer.focus();
+                                            composer.set-selection-offsets(composer.text.character-count * 4, composer.text.character-count * 4);
+                                            chat-draft(composer.text);
+                                        }
+                                    }
+                                }
+                                if chat-bar-info != "": Text {
+                                    text: chat-bar-info;
+                                    color: Theme.chat-sec;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.line;
+                                }
+                            }
+                            if chat-editing != "": Rectangle {
+                                height: 30px;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 4px;
+                                    spacing: 5px;
+                                    Icon {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 14px;
+                                        height: 14px;
+                                        commands: Icons.pencil;
+                                        tint: Theme.accent-text;
+                                    }
+                                    Text {
+                                        text: "Editing message";
+                                        color: Theme.ink;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 0;
+                                    }
+                                    Text {
+                                        text: "Esc to cancel · Enter to save";
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    IconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 26px;
+                                        glyph: 14px;
+                                        icon: Icons.close;
+                                        tip: "Stop editing";
+                                        clicked => { chat-edit-cancel(); }
+                                    }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.composer-border; }
+                            }
+                            if chat-replying != "" && chat-editing == "": Rectangle {
+                                height: 30px;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 4px;
+                                    spacing: 5px;
+                                    Icon {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 14px;
+                                        height: 14px;
+                                        commands: Icons.reply;
+                                        tint: Theme.muted;
+                                    }
+                                    Text {
+                                        text: "Replying to";
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 0;
+                                    }
+                                    Text {
+                                        text: chat-replying;
+                                        color: Theme.ink;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    IconButton {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 26px;
+                                        glyph: 14px;
+                                        icon: Icons.close;
+                                        tip: "Stop replying";
+                                        clicked => { chat-reply-cancel(); }
+                                    }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.composer-border; }
+                            }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 5px;
+                                padding-top: 5px;
+                                padding-bottom: 5px;
+                                spacing: 6px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    clip: true;
+                                    // grows with the words, up to about six lines
+                                    min-height: 30px;
+                                    preferred-height: min(max(30px, composer.preferred-height + 10px), 132px);
+                                    composer := TextInput {
+                                        y: 5px;
+                                        width: parent.width;
+                                        height: parent.height - 10px;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        color: Theme.ink;
+                                        font-size: 14px;
+                                        text-cursor-width: 2px;
+                                        selection-background-color: #E0195F77;
+                                        selection-foreground-color: white;
+                                        accessible-label: chat-placeholder;
+                                        init => { self.focus(); }
+                                        property <int> tick: chat-focus-tick;
+                                        changed tick => { self.focus(); }
+                                        // a message to change was picked (or the
+                                        // change was dropped): its words come in
+                                        property <int> edit-tick: chat-edit-tick;
+                                        changed edit-tick => {
+                                            self.text = chat-edit-text;
+                                            self.focus();
+                                            self.set-selection-offsets(self.text.character-count * 4, self.text.character-count * 4);
+                                        }
+                                        edited => { chat-draft(self.text); }
+                                        key-pressed(e) => {
+                                            // the command list: move, take one
+                                            if chat-hints.length > 0 && chat-editing == "" {
+                                                if e.text == Key.UpArrow {
+                                                    chat-hint-index = mod(chat-hint-index - 1 + chat-hints.length, chat-hints.length);
+                                                    return accept;
+                                                }
+                                                if e.text == Key.DownArrow {
+                                                    chat-hint-index = mod(chat-hint-index + 1, chat-hints.length);
+                                                    return accept;
+                                                }
+                                                if e.text == Key.Tab || (e.text == Key.Return && !e.modifiers.shift && chat-hints-enter) {
+                                                    self.text = chat-hints[chat-hint-index].insert;
+                                                    self.set-selection-offsets(self.text.character-count * 4, self.text.character-count * 4);
+                                                    chat-draft(self.text);
+                                                    return accept;
+                                                }
+                                            }
+                                            if e.text == Key.Return && !e.modifiers.shift {
+                                                if chat-send(self.text) { self.text = ""; }
+                                                return accept;
+                                            }
+                                            if e.text == Key.Escape && chat-editing != "" {
+                                                chat-edit-cancel();
+                                                return accept;
+                                            }
+                                            // Up in an empty box: change your last message
+                                            if e.text == Key.UpArrow && self.text == "" && chat-editing == "" {
+                                                chat-edit-last();
+                                                return accept;
+                                            }
+                                            if e.text == Key.Escape && chat-replying != "" {
+                                                chat-reply-cancel();
+                                                return accept;
+                                            }
+                                            // nothing written: back to the game
+                                            if e.text == Key.Escape && docked && self.text == "" {
+                                                tuck();
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+                                    // a little to the right: the blinking cursor
+                                    // stays visible in front of the hint
+                                    if composer.text == "": Text {
+                                        x: 3px;
+                                        y: 5px;
+                                        width: parent.width - 3px;
+                                        text: chat-placeholder;
+                                        color: Theme.muted;
+                                        font-size: 14px;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: end;
+                                    if composer.text.character-count > 1800: Text {
+                                        text: "\{composer.text.character-count}/2000";
+                                        color: composer.text.character-count > 2000 ? Theme.error : Theme.muted;
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 32px;
+                                        height: 30px;
+                                        border-radius: 9px;
+                                        background: sta.has-hover && composer.text != "" ? Theme.accent-hover : Theme.accent;
+                                        opacity: composer.text == "" ? 0.4 : 1;
+                                        animate opacity { duration: 120ms; }
+                                        accessible-role: button;
+                                        accessible-label: "Send";
+                                        sta := TouchArea {
+                                            mouse-cursor: composer.text == "" ? default : pointer;
+                                            clicked => {
+                                                if chat-send(composer.text) { composer.text = ""; }
+                                                composer.focus();
+                                            }
+                                        }
+                                        Icon { width: 17px; height: 17px; commands: Icons.send; tint: white; stroke-width: 1.8px; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !chat-can-send: VerticalLayout {
+                    vertical-stretch: 0;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-bottom: 8px;
+                    Rectangle {
+                        border-radius: 12px;
+                        background: Theme.composer;
+                        border-width: 1px;
+                        border-color: Theme.composer-border;
+                        HorizontalLayout {
+                            padding: 10px;
+                            padding-left: 12px;
+                            spacing: 8px;
+                            Icon {
+                                y: (parent.height - self.height) / 2;
+                                width: 16px;
+                                height: 16px;
+                                commands: Icons.system(5);
+                                tint: Theme.muted;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "You don't have permission to send messages in this channel.";
+                                color: Theme.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // servers and private calls
-        ScrollView {
+        // inside a server: its name, and the way back to all of them
+        if !chat-page && !in-call && server-head.id != "": Rectangle {
+            height: 48px;
+            vertical-stretch: 0;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 12px;
+                spacing: 8px;
+                IconButton {
+                    y: (parent.height - self.height) / 2;
+                    size: 34px;
+                    glyph: 19px;
+                    icon: Icons.back;
+                    tip: "All servers";
+                    clicked => { focus-server(""); }
+                }
+                Avatar {
+                    y: (parent.height - self.height) / 2;
+                    size: 28px;
+                    square: true;
+                    initial: server-head.initial;
+                    tint: server-head.color;
+                    pic: server-head.pic;
+                }
+                Text {
+                    text: server-head.name;
+                    color: Theme.ink;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if server-head.count > 0: Text {
+                    text: server-head.count + " in voice";
+                    color: Theme.live;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.subtle; }
+        }
+
+        // servers and private calls, or one server's voice rooms
+        if !chat-page && !in-call: ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding-left: 10px;
@@ -1403,7 +3663,7 @@ export component AppWindow inherits Window {
                 for r in rows: ListRow {
                     item: r;
                     clicked(it) => {
-                        if it.kind == 0 { toggle-server(it.id); }
+                        if it.kind == 0 { focus-server(it.id); }
                         if it.kind == 1 || it.kind == 4 { join(it.id); }
                     }
                 }
@@ -1737,36 +3997,37 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                SectionTitle { text: "PUSH TO TALK"; }
+                SectionTitle { text: "KEYS"; }
                 Card {
                     Toggle {
                         text: "Push to talk";
-                        hint: "Your voice goes out only while you hold the key, even inside a game.";
+                        hint: "Talk only while you hold a key.";
                         checked <=> ptt-mode;
                         toggled(v) => { option("ptt", v); }
                     }
-                    if ptt-mode: Divider {}
-                    if ptt-mode: HorizontalLayout {
-                        spacing: 8px;
-                        height: 36px;
-                        Text { text: "Key"; color: Theme.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
-                        Rectangle {
-                            width: 150px;
-                            border-radius: 10px;
-                            background: binding ? Theme.error-bg : kta.has-hover ? Theme.tonal-hover : Theme.tonal;
-                            border-width: 1px;
-                            border-color: binding ? Theme.accent : transparent;
-                            kta := TouchArea { mouse-cursor: pointer; clicked => { bind-ptt(); } }
-                            Text {
-                                text: binding ? "Press a key or mouse button…" : ptt-label == "" ? "Choose a key" : ptt-label;
-                                color: binding ? Theme.accent-text : Theme.ink;
-                                font-size: binding ? 11px : 12px;
-                                font-weight: 600;
-                            }
-                        }
+                    if ptt-mode: KeyRow { label: "Talk key"; key: ptt-label; choosing: binding && binding-for == "ptt"; pick => { bind-key("ptt"); } }
+                    Divider {}
+                    KeyRow { label: "Mute / unmute"; key: mute-label; choosing: binding && binding-for == "mute"; pick => { bind-key("mute"); } }
+                    KeyRow { label: "Deafen / undeafen"; key: deafen-label; choosing: binding && binding-for == "deafen"; pick => { bind-key("deafen"); } }
+                    KeyRow { label: "Show / hide overlay"; key: overlay-label; choosing: binding && binding-for == "overlay"; pick => { bind-key("overlay"); } }
+                    KeyRow { label: "Open Zrzur Voice"; key: chat-label; choosing: binding && binding-for == "chat"; pick => { bind-key("chat"); } }
+                    KeyRow { label: "Share screen"; key: share-key-label; choosing: binding && binding-for == "share"; pick => { bind-key("share"); } }
+                    Text {
+                        text: "Up to 3 keys or buttons together, controllers too. Esc removes a key.";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
-                    if ptt-mode && !ptt-allowed: Text {
-                        text: "macOS asks first: System Settings → Privacy & Security → Input Monitoring → turn on Zrzur Voice.";
+                    // only macOS has a permission to give; elsewhere (Linux)
+                    // the system lets no app listen to keys
+                    if !ptt-allowed && root.mac: Text {
+                        text: "Allow Zrzur Voice in System Settings → Privacy & Security → Input Monitoring.";
+                        color: Theme.accent-text;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    if !ptt-allowed && !root.mac: Text {
+                        text: "Keys don't work here while another app is in front.";
                         color: Theme.accent-text;
                         font-size: 11px;
                         wrap: word-wrap;
@@ -1777,7 +4038,7 @@ export component AppWindow inherits Window {
                 Card {
                     Toggle {
                         text: "Show over games";
-                        hint: "Who's in the call, in a corner over full-screen games. Clicks go to the game.";
+                        hint: "Who's in the call, in a corner of your game.";
                         checked <=> overlay-on;
                         toggled(v) => { option("overlay", v); }
                     }
@@ -1790,7 +4051,7 @@ export component AppWindow inherits Window {
                     if overlay-on: Divider {}
                     if overlay-on: Toggle {
                         text: "Outside games too";
-                        hint: "Also over other windows while you're in a call.";
+                        hint: "Over any window while in a call.";
                         checked <=> overlay-always;
                         toggled(v) => { option("overlay-always", v); }
                     }
@@ -1798,8 +4059,7 @@ export component AppWindow inherits Window {
                     if overlay-on: VerticalLayout {
                         spacing: 6px;
                         Text { text: "Corner"; color: Theme.ink; font-size: 13px; }
-                        Segmented {
-                            options: ["Top left", "Top right", "Bottom left", "Bottom right"];
+                        CornerPicker {
                             selected: overlay-corner;
                             picked(i) => { overlay-pick("corner", i); }
                         }
@@ -1834,6 +4094,65 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                SectionTitle { text: "SIDE BUTTON"; }
+                Card {
+                    Toggle {
+                        text: "Side button";
+                        hint: "A tab on the screen's edge: click it to chat over your game.";
+                        checked: dock-on;
+                        toggled(v) => { option("dock", v); }
+                    }
+                    if dock-on: Divider {}
+                    if dock-on: Toggle {
+                        text: "Hide when I click the game";
+                        hint: "Off: it stays until you close it.";
+                        checked: dock-autotuck;
+                        toggled(v) => { option("dock-autotuck", v); }
+                    }
+                    if dock-on: Divider {}
+                    if dock-on: VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "Edge"; color: Theme.ink; font-size: 13px; }
+                        Segmented {
+                            options: ["Right", "Left", "Top"];
+                            selected: dock-side;
+                            picked(i) => { overlay-pick("dock-side", i); }
+                        }
+                    }
+                    if dock-on: Divider {}
+                    // the same key as in KEYS: it slides the window out of the tab
+                    if dock-on: KeyRow { label: "Open with keys"; key: chat-label; choosing: binding && binding-for == "chat"; pick => { bind-key("chat"); } }
+                    if dock-on: Text {
+                        text: "Up to 3 keys together, or a controller button. Drag the tab to move it. Games must be in borderless mode.";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                SectionTitle { text: "SCREEN SHARE"; }
+                Card {
+                    Segmented {
+                        options: ["Best", "Smooth", "Light"];
+                        selected: share-quality;
+                        picked(i) => { overlay-pick("share-quality", i); }
+                    }
+                    Text {
+                        text: share-quality == 0 ? "The most your account allows (up to 1080p 60 with Plus)."
+                            : share-quality == 1 ? "720p at your full frame rate." : "720p 30. Easiest on the game.";
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    Divider {}
+                    Toggle {
+                        text: "Hide from streams";
+                        hint: "OBS and recordings don't see Zrzur Voice.";
+                        checked: hide-from-capture;
+                        toggled(v) => { option("hide-from-capture", v); }
+                    }
+                }
+
                 SectionTitle { text: "APP"; }
                 Card {
                     Toggle {
@@ -1844,7 +4163,7 @@ export component AppWindow inherits Window {
                     Divider {}
                     Toggle {
                         text: "Start hidden in the tray";
-                        hint: "Closing the window keeps you in the call.";
+                        hint: "Closing keeps you in the call.";
                         checked <=> start-minimised;
                         toggled(v) => { option("start-minimised", v); }
                     }
@@ -1892,65 +4211,576 @@ export component AppWindow inherits Window {
             }
         }
     }
+
+    // ---------- a bot's form ----------
+    if chat-modal-open: Rectangle {
+        background: #000000A6;
+        TouchArea { }
+        Rectangle {
+            x: 14px;
+            width: parent.width - 28px;
+            height: min(parent.height - 48px, mv.preferred-height);
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #000000A0;
+            mv := VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: chat-modal-title;
+                        color: Theme.ink;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        size: 28px;
+                        glyph: 16px;
+                        icon: Icons.close;
+                        tip: "Close";
+                        clicked => { chat-modal-close(); }
+                    }
+                }
+                ScrollView {
+                    height: min(root.height - 190px, fl.preferred-height);
+                    content-height: fl.preferred-height;
+                    fl := VerticalLayout {
+                        width: parent.width;
+                        spacing: 14px;
+                        for f[i] in chat-modal-fields: VerticalLayout {
+                            spacing: 6px;
+                            if f.kind != 2: Text {
+                                text: f.required ? f.label + " *" : f.label;
+                                color: Theme.sec;
+                                font-size: 12px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            if f.detail != "" && f.kind != 2: Text {
+                                text: f.detail;
+                                color: Theme.muted;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                            if f.kind == 0 || f.kind == 1: Rectangle {
+                                height: f.kind == 1 ? 96px : 40px;
+                                border-radius: 8px;
+                                background: Theme.input;
+                                border-width: 1px;
+                                border-color: fin.has-focus ? Theme.composer-focus : Theme.field-border;
+                                TouchArea { mouse-cursor: text; clicked => { fin.focus(); } }
+                                fin := TextInput {
+                                    x: 12px;
+                                    y: f.kind == 1 ? 10px : (parent.height - self.height) / 2;
+                                    width: parent.width - 24px;
+                                    height: f.kind == 1 ? parent.height - 20px : self.preferred-height;
+                                    text: f.value;
+                                    single-line: f.kind == 0;
+                                    wrap: f.kind == 1 ? word-wrap : no-wrap;
+                                    color: Theme.ink;
+                                    font-size: 13px;
+                                    selection-background-color: #E0195F77;
+                                    edited => { chat-modal-input(i, self.text); }
+                                }
+                                if fin.text == "" && f.placeholder != "": Text {
+                                    x: 12px;
+                                    y: f.kind == 1 ? 10px : (parent.height - self.height) / 2;
+                                    text: f.placeholder;
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                }
+                            }
+                            if f.kind == 2: Rectangle {
+                                height: 30px;
+                                accessible-role: checkbox;
+                                accessible-checked: f.checked;
+                                accessible-label: f.label;
+                                TouchArea { mouse-cursor: pointer; clicked => { chat-modal-check(i); } }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Rectangle {
+                                        y: 5px;
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 5px;
+                                        background: f.checked ? Theme.accent : Theme.input;
+                                        border-width: f.checked ? 0px : 1.5px;
+                                        border-color: Theme.field-hover;
+                                        if f.checked: Icon {
+                                            width: 14px;
+                                            height: 14px;
+                                            commands: Icons.check;
+                                            stroke-width: 2.2px;
+                                            tint: white;
+                                        }
+                                    }
+                                    Text {
+                                        text: f.label;
+                                        color: Theme.ink;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if f.kind == 3: Rectangle {
+                                height: 40px;
+                                border-radius: 8px;
+                                background: cta.has-hover ? Theme.tonal : Theme.input;
+                                border-width: 1px;
+                                border-color: Theme.field-border;
+                                cta := TouchArea { mouse-cursor: pointer; clicked => { chat-modal-choose(i); } }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: f.choice != "" ? f.choice : "Pick one";
+                                        color: f.choice != "" ? Theme.ink : Theme.muted;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Icon {
+                                        y: (parent.height - self.height) / 2;
+                                        width: 16px;
+                                        height: 16px;
+                                        commands: Icons.chevron;
+                                    }
+                                }
+                            }
+                            if f.kind == 4: Text {
+                                text: "This part can only be filled in the Zrzur app.";
+                                color: Theme.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                if chat-modal-error != "": Text {
+                    text: chat-modal-error;
+                    color: Theme.error;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Rectangle {
+                        width: 90px;
+                        height: 38px;
+                        border-radius: 10px;
+                        background: mcta.has-hover ? Theme.tonal-hover : Theme.tonal;
+                        mcta := TouchArea { mouse-cursor: pointer; clicked => { chat-modal-close(); } }
+                        Text { text: "Cancel"; color: Theme.ink; font-size: 13px; font-weight: 600; }
+                    }
+                    PrimaryButton {
+                        width: 110px;
+                        height: 38px;
+                        text: chat-modal-busy ? "Sending…" : "Submit";
+                        enabled: !chat-modal-busy;
+                        clicked => { chat-modal-submit(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- a bot's select menu ----------
+    if chat-picker-open: Rectangle {
+        background: #000000A6;
+        TouchArea { clicked => { chat-picker-close(); } }
+        Rectangle {
+            x: 14px;
+            width: parent.width - 28px;
+            height: pv.preferred-height;
+            y: max(24px, (parent.height - self.height) / 2);
+            border-radius: 14px;
+            background: Theme.menu;
+            border-width: 1px;
+            border-color: Theme.composer-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #000000A0;
+            TouchArea { }
+            pv := VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    spacing: 8px;
+                    Text {
+                        text: chat-picker-title;
+                        color: Theme.ink;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    IconButton {
+                        size: 26px;
+                        glyph: 15px;
+                        icon: Icons.close;
+                        tip: "Close";
+                        clicked => { chat-picker-close(); }
+                    }
+                }
+                if chat-picker-search-shown: Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    background: Theme.input;
+                    border-width: 1px;
+                    border-color: pin.has-focus ? Theme.composer-focus : Theme.field-border;
+                    pin := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.height) / 2;
+                        single-line: true;
+                        color: Theme.ink;
+                        font-size: 13px;
+                        edited => { chat-picker-search(self.text); }
+                    }
+                    if pin.text == "": Text {
+                        x: 10px;
+                        y: (parent.height - self.height) / 2;
+                        text: "Search";
+                        color: Theme.muted;
+                        font-size: 13px;
+                    }
+                }
+                ScrollView {
+                    height: min(root.height - 220px, max(44px, chat-picker-items.length * 44px));
+                    content-height: chat-picker-items.length * 44px;
+                    VerticalLayout {
+                        for it in chat-picker-items: Rectangle {
+                            height: 44px;
+                            border-radius: 8px;
+                            background: ita.has-hover ? Theme.tonal : it.chosen && !chat-picker-multi ? Theme.selected : transparent;
+                            accessible-role: button;
+                            accessible-checked: it.chosen;
+                            accessible-label: it.label;
+                            ita := TouchArea { mouse-cursor: pointer; clicked => { chat-picker-pick(it.value); } }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                if chat-picker-multi: Rectangle {
+                                    y: 12px;
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 5px;
+                                    background: it.chosen ? Theme.accent : transparent;
+                                    border-width: it.chosen ? 0px : 1.5px;
+                                    border-color: Theme.field-hover;
+                                    if it.chosen: Icon {
+                                        width: 14px;
+                                        height: 14px;
+                                        commands: Icons.check;
+                                        stroke-width: 2.2px;
+                                        tint: white;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: it.label;
+                                        color: Theme.ink;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    if it.detail != "": Text {
+                                        text: it.detail;
+                                        color: Theme.chat-sec;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                                if it.chosen && !chat-picker-multi: Icon {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 16px;
+                                    height: 16px;
+                                    commands: Icons.check;
+                                    tint: Theme.accent-text;
+                                }
+                            }
+                        }
+                    }
+                }
+                if chat-picker-items.length == 0: Text {
+                    text: "Nothing matches.";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+                if chat-picker-multi: HorizontalLayout {
+                    padding-left: 6px;
+                    spacing: 8px;
+                    Text {
+                        text: chat-picker-note;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    PrimaryButton {
+                        width: 96px;
+                        height: 34px;
+                        text: "Confirm";
+                        enabled: chat-picker-can-confirm;
+                        clicked => { chat-picker-confirm(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- resizing (Windows: no system frame) ----------
+    // thin strips on every edge and corner, last so they are on top
+    if frameless && !mac: Rectangle {
+        property <length> edge: 6px;
+        property <length> corner: 12px;
+        // sides
+        TouchArea { x: corner; y: 0; width: parent.width - 2 * corner; height: edge; mouse-cursor: ns-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(1); } } }
+        TouchArea { x: corner; y: parent.height - edge; width: parent.width - 2 * corner; height: edge; mouse-cursor: ns-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(4); } } }
+        TouchArea { x: 0; y: corner; width: edge; height: parent.height - 2 * corner; mouse-cursor: ew-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(7); } } }
+        TouchArea { x: parent.width - edge; y: corner; width: edge; height: parent.height - 2 * corner; mouse-cursor: ew-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(0); } } }
+        // corners (the top right one is the close button's: only its outer rim)
+        TouchArea { x: 0; y: 0; width: corner; height: corner; mouse-cursor: nwse-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(3); } } }
+        TouchArea { x: parent.width - edge; y: 0; width: edge; height: corner; mouse-cursor: nesw-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(2); } } }
+        TouchArea { x: 0; y: parent.height - corner; width: corner; height: corner; mouse-cursor: nesw-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(6); } } }
+        TouchArea { x: parent.width - corner; y: parent.height - corner; width: corner; height: corner; mouse-cursor: nwse-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { resize-window(5); } } }
+    }
+}
+
+// The overlay's picture: round, a green ring outside it while the person is
+// heard (no animation: the overlay is drawn once per change, overlay.rs)
+component OverlayFace inherits Rectangle {
+    in property <Person> p;
+    in property <float> scale: 1;
+    property <length> side: 26px * scale;
+    property <image> picture: p.pic >= 0 ? Pictures.list[p.pic] : @image-url("");
+    width: side + 6px * scale;
+    height: side + 6px * scale;
+    border-radius: self.height / 2;
+    border-width: p.speaking ? 2px * scale : 0px;
+    border-color: Theme.live;
+    // a soft glow just outside the ring
+    if p.speaking: Rectangle {
+        width: parent.width + 4px * scale;
+        height: parent.height + 4px * scale;
+        border-radius: self.height / 2;
+        border-width: 2px * scale;
+        border-color: Theme.live.with-alpha(0.28);
+    }
+    Rectangle {
+        width: side;
+        height: side;
+        border-radius: side / 2;
+        background: picture.width > 0 ? transparent : p.color;
+        if picture.width == 0: Text {
+            text: p.initial;
+            color: white;
+            font-size: side * 0.42;
+            font-weight: 700;
+        }
+        if picture.width > 0: Image {
+            width: side;
+            height: side;
+            source: picture;
+            image-rendering: smooth;
+        }
+    }
+}
+
+// The name alone, no box (owner, 2026-12-06): a dark edge round the letters
+// keeps it readable over any game. LIVE and the mute signs follow it.
+component OverlayLabel inherits Rectangle {
+    in property <Person> p;
+    in property <float> scale: 1;
+    height: 22px * scale;
+    width: row.preferred-width;
+    row := HorizontalLayout {
+        padding-left: 3px * scale;
+        padding-right: 3px * scale;
+        spacing: 5px * scale;
+        Text {
+            text: p.name;
+            color: p.silenced ? #9A9CA8 : white;
+            font-size: 12px * scale;
+            font-weight: p.speaking ? 700 : 600;
+            vertical-alignment: center;
+            overflow: elide;
+            max-width: 140px * scale;
+            stroke: #000000D0;
+            stroke-width: 2px * scale;
+            stroke-style: outside;
+        }
+        if p.live: LiveBadge { y: (22px * scale - self.height) / 2; scale: scale * 0.85; }
+        if p.silenced: Icon { y: (22px * scale - self.height) / 2; commands: Icons.speaker-off; tint: #9A9CA8; stroke-width: 1.8px; width: 12px * scale; height: 12px * scale; }
+        if p.muted && !p.deafened: Icon { y: (22px * scale - self.height) / 2; commands: Icons.mic-off; tint: #FF6B7D; stroke-width: 1.8px; width: 12px * scale; height: 12px * scale; }
+        if p.deafened: Icon { y: (22px * scale - self.height) / 2; commands: Icons.head-off; tint: #FF6B7D; stroke-width: 1.8px; width: 12px * scale; height: 12px * scale; }
+    }
 }
 
 // Over games: who is in the call, small, in a corner of the screen. Clicks
 // go through to the game and it never takes the keyboard (overlay.rs).
-// Windows: the background is the one colour Windows makes see-through, so
-// only the pills show. macOS: a filter makes the black background clear.
+// Windows: drawn with real see-through pixels (clear: the window shows only
+// what is painted, with soft edges). macOS: a filter makes the black
+// background clear. Elsewhere: a small dark panel.
 export component OverlayWindow inherits Window {
     in property <[Person]> people;
+    // more people than shown
+    in property <int> more;
     // 0 top left, 1 top right, 2 bottom left, 3 bottom right
     in property <int> corner;
     in property <float> scale: 1;
+    in property <bool> clear;
     in property <bool> keyed;
-    // the colour the system leaves out: #010001 on Windows, black on macOS
-    in property <color> key: #010001;
+    // the colour the system leaves out: black on macOS
+    in property <color> key: #000000;
+    property <bool> right: corner == 1 || corner == 3;
     title: "Zrzur Voice overlay";
     no-frame: true;
     always-on-top: true;
-    background: keyed ? key : #111218;
-    width: 240px * scale;
-    height: list.preferred-height;
+    background: clear ? transparent : keyed ? key : #111218;
+    // one size, whoever is in the call: the see-through part costs nothing,
+    // and the window never has to change size while people come and go
+    width: 250px * scale;
+    height: clear ? (8 * 36px + 30px) * scale : list.preferred-height;
     default-font-size: 12px;
 
     list := VerticalLayout {
-        alignment: start;
-        padding: keyed ? 0px : 6px * scale;
+        // bottom corners grow upward
+        alignment: corner >= 2 ? end : start;
+        padding: clear || keyed ? 2px * scale : 6px * scale;
         spacing: 4px * scale;
         for p in people: HorizontalLayout {
-            alignment: corner == 1 || corner == 3 ? end : start;
+            alignment: right ? end : start;
+            spacing: 6px * scale;
+            if !right: OverlayFace { p: p; scale: scale; }
+            VerticalLayout {
+                alignment: center;
+                OverlayLabel { p: p; scale: scale; }
+            }
+            if right: OverlayFace { p: p; scale: scale; }
+        }
+        if more > 0: HorizontalLayout {
+            alignment: right ? end : start;
+            padding-left: right ? 0px : 4px * scale;
+            padding-right: right ? 4px * scale : 0px;
             Rectangle {
-                height: 28px * scale;
+                height: 20px * scale;
+                width: more-text.preferred-width + 16px * scale;
                 border-radius: self.height / 2;
-                background: #16171E;
-                HorizontalLayout {
-                    padding-left: 2px * scale;
-                    padding-right: 10px * scale;
-                    spacing: 6px * scale;
-                    Avatar {
-                        y: 0px;
-                        size: 22px * scale;
-                        gap: #16171E;
-                        initial: p.initial;
-                        tint: p.color;
-                        pic: p.pic;
-                        speaking: p.speaking;
-                    }
-                    Text {
-                        text: p.name;
-                        color: p.silenced ? #8B8D98 : p.speaking ? white : #DADCE8;
-                        font-size: 12px * scale;
-                        font-weight: p.speaking ? 600 : 500;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        max-width: 150px * scale;
-                    }
-                    if p.silenced: Icon { y: (28px * scale - self.height) / 2; commands: Icons.speaker-off; tint: #8B8D98; width: 13px * scale; height: 13px * scale; }
-                    if p.muted && !p.deafened: Icon { y: (28px * scale - self.height) / 2; commands: Icons.mic-off; tint: Theme.error; width: 13px * scale; height: 13px * scale; }
-                    if p.deafened: Icon { y: (28px * scale - self.height) / 2; commands: Icons.head-off; tint: Theme.error; width: 13px * scale; height: 13px * scale; }
+                background: #0A0B12A0;
+                more-text := Text {
+                    text: "+" + more + " more";
+                    color: #DADCE8;
+                    font-size: 11px * scale;
+                    font-weight: 600;
                 }
             }
         }
+    }
+}
+
+// The side button's handle (dock.rs): a small tab on the screen's edge,
+// above games too. Click: the window slides out on the chat. Drag: moves
+// along the edge. The light: someone talks in your call; the badge: new
+// messages.
+export component DockHandle inherits Window {
+    // 0 right, 1 left, 2 top
+    in property <int> side;
+    in property <int> unread;
+    in property <bool> in-call;
+    in property <bool> talking;
+    callback pressed(length, length);
+    callback moved(length, length);
+    callback released();
+    title: "Zrzur Voice side button";
+    no-frame: true;
+    always-on-top: true;
+    // a small dark tab on the screen's edge, as game bars do: straight
+    // where it meets the edge, rounded outside (dock.rs cuts the window to
+    // this shape on Windows; TAB there matches these sizes). The logo, and
+    // an arrow toward where the window comes out.
+    property <bool> across: side == 2;
+    width: across ? 56px : 28px;
+    height: across ? 28px : 56px;
+    background: #0B0C12;
+    default-font-size: 11px;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.pressed(self.mouse-x, self.mouse-y); }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up { root.released(); }
+        }
+        moved => { if self.pressed { root.moved(self.mouse-x, self.mouse-y); } }
+    }
+    accessible-role: button;
+    accessible-label: unread > 0 ? "Open Zrzur Voice, \{unread} new messages" : "Open Zrzur Voice";
+    // the face: dark and quiet so it never pulls the eye from the game, a
+    // thin grey ring (no colour: the logo is what shows). It reaches
+    // 2 px past the edge side so no line shows against the screen's edge.
+    Rectangle {
+        x: side == 1 ? -2px : 0px;
+        y: side == 2 ? -2px : 0px;
+        width: across ? parent.width : parent.width + 2px;
+        height: across ? parent.height + 2px : parent.height;
+        border-top-left-radius: side == 0 ? 9px : 0px;
+        border-bottom-left-radius: side == 0 || side == 2 ? 9px : 0px;
+        border-top-right-radius: side == 1 ? 9px : 0px;
+        border-bottom-right-radius: side == 1 || side == 2 ? 9px : 0px;
+        background: ta.pressed ? #1E2030 : ta.has-hover ? #171826 : #0F1018;
+        border-width: 1px;
+        border-color: ta.has-hover ? #FFFFFF33 : #FFFFFF1A;
+        animate background, border-color { duration: 120ms; }
+    }
+    // logo and arrow, along the tab
+    Logo {
+        x: across ? 8px : (parent.width - self.width) / 2;
+        y: across ? (parent.height - self.height) / 2 : 8px;
+        width: 18px;
+        height: 18px;
+    }
+    Icon {
+        x: across ? parent.width - self.width - 8px : (parent.width - self.width) / 2;
+        y: across ? (parent.height - self.height) / 2 : parent.height - self.height - 8px;
+        width: 14px;
+        height: 14px;
+        stroke-width: 2.2px;
+        // toward the screen: where the window comes out
+        commands: side == 0 ? Icons.chevron-back : side == 1 ? Icons.chevron-side : Icons.chevron;
+        tint: ta.has-hover ? #FFFFFFE6 : #FFFFFF8C;
+    }
+    // new messages: a raspberry dot at the outer corner
+    if unread > 0: Rectangle {
+        x: side == 1 ? parent.width - 10px : 3px;
+        y: side == 2 ? parent.height - 10px : 3px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: Theme.accent;
     }
 }
