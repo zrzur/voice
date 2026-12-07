@@ -2485,7 +2485,7 @@ export component AppWindow inherits Window {
     in property <string> share-key-label;
     // screen share: 0 best, 1 smooth, 2 light; kept out of captures
     in property <int> share-quality;
-    in property <bool> hide-from-capture: true;
+    in property <bool> hide-from-capture: false;
     callback focus-server(string);
     // inside a server: its heading (an empty id on the list of servers)
     in property <Row> server-head;
@@ -4146,8 +4146,8 @@ export component AppWindow inherits Window {
                     }
                     Divider {}
                     Toggle {
-                        text: "Hide from streams";
-                        hint: "OBS and recordings don't see Zrzur Voice.";
+                        text: "Hide from screenshots and streams";
+                        hint: "For streaming: OBS, recordings and screenshots don't see Zrzur Voice.";
                         checked: hide-from-capture;
                         toggled(v) => { option("hide-from-capture", v); }
                     }

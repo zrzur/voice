@@ -1,7 +1,8 @@
 //! Streaming while Zrzur Voice is open over the game: its windows (the
 //! main one, the side tab, the overlay) are left out of screen captures,
 //! so OBS, the Game Bar, a recording or a screen share of your own never
-//! show your chats, while you still see them.
+//! show your chats, while you still see them. Off unless the person turns
+//! it on in Settings (it also keeps the app out of screenshots).
 //!
 //! - Windows 10 2004 and newer: `WDA_EXCLUDEFROMCAPTURE` (the window is
 //!   simply not in the picture). Older Windows: `WDA_MONITOR` (it shows black).
@@ -12,7 +13,7 @@ use slint::winit_030::winit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The setting, read by every window as it opens
-pub static HIDE: AtomicBool = AtomicBool::new(true);
+pub static HIDE: AtomicBool = AtomicBool::new(false);
 
 /// Apply the setting to one window
 pub fn apply(w: &winit::window::Window) {
