@@ -2361,20 +2361,14 @@ component ShareRow inherits Rectangle {
     in property <bool> picked;
     callback pick();
     callback go();
-    height: pictured ? 42px : 34px;
-    border-radius: 8px;
-    background: picked ? @linear-gradient(90deg, #E0195F26 0%, #E0195F08 100%)
+    height: pictured ? 52px : 38px;
+    border-radius: 10px;
+    background: picked ? @linear-gradient(90deg, #E0195F24 0%, #E0195F08 100%)
         : ta.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: picked ? #E0195F40 : transparent;
+    animate background, border-color { duration: 140ms; }
     clip: true;
-    // the picked one: a thin accent edge at its start
-    if root.picked: Rectangle {
-        x: 0;
-        y: 7px;
-        width: 2.5px;
-        height: parent.height - 14px;
-        border-radius: 1.25px;
-        background: Theme.accent;
-    }
     accessible-role: radio-button;
     accessible-checked: picked;
     accessible-label: detail != "" ? text + ", " + detail : text;
@@ -2385,14 +2379,14 @@ component ShareRow inherits Rectangle {
         double-clicked => { root.go(); }
     }
     HorizontalLayout {
-        padding-left: root.pictured ? 4px : 10px;
-        padding-right: 10px;
-        padding-top: 4px;
-        padding-bottom: 4px;
-        spacing: 9px;
+        padding-left: root.pictured ? 6px : 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 11px;
         if root.pictured: Rectangle {
-            width: 56px;
-            border-radius: 5px;
+            width: 70px;
+            border-radius: 6px;
             background: #000000;
             border-width: 1px;
             border-color: root.picked ? #FF7AA866 : Theme.line;
@@ -2404,26 +2398,27 @@ component ShareRow inherits Rectangle {
                 image-fit: root.app ? contain : cover;
             }
             if root.picture.width == 0: Icon {
-                width: 15px;
-                height: 15px;
+                width: 17px;
+                height: 17px;
                 commands: Icons.screen;
                 tint: Theme.muted;
             }
         }
         if root.pictured: VerticalLayout {
             alignment: center;
+            spacing: 2px;
             horizontal-stretch: 1;
             Text {
                 text: root.text;
                 color: root.picked ? Theme.ink : Theme.sec;
-                font-size: 12px;
+                font-size: 13px;
                 font-weight: 600;
                 overflow: elide;
             }
             Text {
                 text: root.detail;
                 color: Theme.muted;
-                font-size: 10.5px;
+                font-size: 11.5px;
                 overflow: elide;
             }
         }
@@ -2457,7 +2452,7 @@ component ShareQualityRow inherits Rectangle {
     in property <bool> picked;
     callback pick();
     callback go();
-    height: 50px;
+    height: 56px;
     border-radius: 10px;
     background: picked ? @linear-gradient(90deg, #E0195F2E 0%, #E0195F0A 70%, #E0195F00 100%)
         : ta.has-hover ? Theme.hover : transparent;
@@ -2499,28 +2494,28 @@ component ShareQualityRow inherits Rectangle {
             Text {
                 text: root.text;
                 color: root.picked ? Theme.ink : Theme.sec;
-                font-size: 12.5px;
+                font-size: 13.5px;
                 font-weight: 700;
                 overflow: elide;
             }
             Text {
                 text: root.hint;
                 color: Theme.muted;
-                font-size: 10.5px;
+                font-size: 11.5px;
                 overflow: elide;
             }
         }
         Rectangle {
             y: (parent.height - self.height) / 2;
-            width: lt.preferred-width + 14px;
-            height: 22px;
-            border-radius: 11px;
+            width: lt.preferred-width + 16px;
+            height: 24px;
+            border-radius: 12px;
             background: root.picked ? #E0195F33 : Theme.tonal;
             animate background { duration: 140ms; }
             lt := Text {
                 text: root.label;
                 color: root.picked ? Theme.accent-text : Theme.muted;
-                font-size: 11px;
+                font-size: 12px;
                 font-weight: 700;
             }
         }
@@ -2532,7 +2527,7 @@ component ShareKind inherits Rectangle {
     in property <string> text;
     in property <bool> active;
     callback clicked();
-    height: 26px;
+    height: 30px;
     accessible-role: tab;
     accessible-label: text;
     accessible-checked: active;
@@ -2541,13 +2536,13 @@ component ShareKind inherits Rectangle {
     Text {
         text: root.text;
         color: root.active ? Theme.ink : ta.has-hover ? Theme.sec : Theme.muted;
-        font-size: 12px;
+        font-size: 13px;
         font-weight: root.active ? 600 : 500;
     }
     if root.active: Rectangle {
         y: parent.height - 2px;
         height: 2px;
-        width: 22px;
+        width: 24px;
         border-radius: 1px;
         background: Theme.ink;
     }
@@ -4688,8 +4683,8 @@ export component AppWindow inherits Window {
             accessible-label: share-step == 0 ? "Share: what" : "Share: quality";
             TouchArea { }
             sv := VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
+                padding: 12px;
+                spacing: 8px;
                 // the heading: what this step asks
                 HorizontalLayout {
                     spacing: 4px;
@@ -4703,7 +4698,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: share-step == 0 ? "Share" : "Quality";
                         color: Theme.ink;
-                        font-size: 13.5px;
+                        font-size: 15px;
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -4729,7 +4724,7 @@ export component AppWindow inherits Window {
                     // as tall as it needs, at most what the window has room
                     // for; many apps scroll by wheel or drag, without a bar
                     Flickable {
-                        height: min(list.preferred-height, max(42px, root.height - 190px));
+                        height: min(list.preferred-height, max(52px, root.height - 200px));
                         viewport-height: list.preferred-height;
                         list := VerticalLayout {
                             width: parent.width;
@@ -4759,7 +4754,7 @@ export component AppWindow inherits Window {
                                     go => { share-app-picked = i; if share-ask { share-step = 1; } else { share-go(1, i, share-option-picked); } }
                                 }
                                 if share-apps.length == 0: Text {
-                                    height: 42px;
+                                    height: 52px;
                                     text: "No open apps.";
                                     color: Theme.muted;
                                     font-size: 12px;
@@ -4778,9 +4773,9 @@ export component AppWindow inherits Window {
                             ? (share-app-picked < share-apps.length ? share-apps[share-app-picked].name : "")
                             : (share-screen-picked < share-screens.length ? share-screens[share-screen-picked].name : "");
                         color: Theme.muted;
-                        font-size: 11px;
+                        font-size: 12px;
                         overflow: elide;
-                        height: 18px;
+                        height: 20px;
                     }
                     for q[i] in share-qualities: ShareQualityRow {
                         text: q.name;
@@ -4797,8 +4792,8 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     Rectangle {
                         horizontal-stretch: 1;
-                        height: 32px;
-                        border-radius: 8px;
+                        height: 36px;
+                        border-radius: 10px;
                         background: scta.pressed ? Theme.tonal-pressed : scta.has-hover ? Theme.tonal-hover : Theme.tonal;
                         accessible-role: button;
                         accessible-label: share-step == 1 ? "Back" : "Cancel";
@@ -4807,12 +4802,12 @@ export component AppWindow inherits Window {
                             mouse-cursor: pointer;
                             clicked => { if share-step == 1 { share-step = 0; } else { share-cancel(); } }
                         }
-                        Text { text: share-step == 1 ? "Back" : "Cancel"; color: Theme.ink; font-size: 12.5px; font-weight: 600; }
+                        Text { text: share-step == 1 ? "Back" : "Cancel"; color: Theme.ink; font-size: 13.5px; font-weight: 600; }
                     }
                     PrimaryButton {
                         horizontal-stretch: 1;
-                        height: 32px;
-                        border-radius: 8px;
+                        height: 36px;
+                        border-radius: 10px;
                         text: share-step == 0 && share-ask ? "Next" : "Share";
                         enabled: share-tab == 1 ? share-apps.length > 0 : share-screens.length > 0;
                         clicked => {
