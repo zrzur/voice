@@ -77,8 +77,13 @@ pub struct Settings {
     /// The key that starts and stops sharing your screen
     pub share_key: String,
     /// Zrzur Voice's windows are left out of screen captures: a stream or
-    /// a recording (OBS, Discord, the Game Bar) never shows your chats
+    /// a recording (OBS, Discord, the Game Bar) never shows your chats.
+    /// Off unless the person turns it on: it also blocks screenshots.
     pub hide_from_capture: bool,
+    /// Which capture default this file has seen (0: from 0.2.0 or before,
+    /// when hiding was on for everyone)
+    #[serde(default)]
+    pub capture_defaults: u8,
 }
 
 /// What the window may be: the same limits as app.slint's AppWindow
@@ -87,6 +92,10 @@ pub const WINDOW_MAX: (f32, f32) = (900.0, 1400.0);
 
 /// 1: noise isolation starts at Standard, like the Zrzur app (it was Strong)
 const SOUND_DEFAULTS: u8 = 1;
+
+/// 1: hiding from captures is off until the person turns it on (it was on,
+/// and screenshots of the app came out without it; owner, 2026-12-07)
+const CAPTURE_DEFAULTS: u8 = 1;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -129,7 +138,8 @@ impl Default for Settings {
             dock_autotuck: true,
             share_quality: 0,
             share_key: String::new(),
-            hide_from_capture: true,
+            hide_from_capture: false,
+            capture_defaults: CAPTURE_DEFAULTS,
         }
     }
 }
@@ -140,13 +150,22 @@ fn path() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        let mut s: Self = path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut s = path().and_then(|p| std::fs::read(p).ok()).map(|b| Self::parse(&b)).unwrap_or_default();
+        let before = (s.sound_defaults, s.capture_defaults);
         s.upgrade();
         s.sanitize();
+        // an upgrade is written down at once, so it happens only once
+        if before != (s.sound_defaults, s.capture_defaults) {
+            s.save();
+        }
         s
+    }
+
+    /// The file's settings; a byte-order mark in front (Notepad and
+    /// PowerShell add one) is not a reason to lose them all
+    fn parse(bytes: &[u8]) -> Self {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        serde_json::from_slice(bytes).unwrap_or_default()
     }
 
     /// Values from a file edited by hand (or by an older or newer version)
@@ -179,6 +198,12 @@ impl Settings {
             self.isolation = 1;
         }
         self.sound_defaults = SOUND_DEFAULTS;
+        // Once: 0.2.0 and before hid the app for everyone, so "on" there was
+        // the default, not a choice. Whoever streams turns it on again.
+        if self.capture_defaults < 1 {
+            self.hide_from_capture = false;
+        }
+        self.capture_defaults = CAPTURE_DEFAULTS;
     }
 
     pub fn save(&self) {
@@ -246,6 +271,32 @@ mod tests {
         ai.upgrade();
         assert_eq!(ai.isolation, 3);
         assert_eq!(Settings::default().isolation, 1);
+    }
+
+    #[test]
+    fn hiding_from_captures_starts_off_and_old_files_lose_the_old_default_once() {
+        assert!(!Settings::default().hide_from_capture);
+        // a 0.2.0 file: hiding on (its default), no capture_defaults
+        let mut old: Settings = serde_json::from_str(r#"{"hide_from_capture": true}"#).unwrap();
+        assert_eq!(old.capture_defaults, 0);
+        old.upgrade();
+        assert!(!old.hide_from_capture);
+        // turned on afterwards by the person: kept
+        old.hide_from_capture = true;
+        old.upgrade();
+        assert!(old.hide_from_capture);
+        let saved = serde_json::to_string(&old).unwrap();
+        let mut again: Settings = serde_json::from_str(&saved).unwrap();
+        again.upgrade();
+        assert!(again.hide_from_capture);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_lose_the_settings() {
+        let s = Settings::parse(b"\xEF\xBB\xBF{\"dock\": true, \"isolation\": 3}");
+        assert!(s.dock);
+        assert_eq!(s.isolation, 3);
+        assert_eq!(Settings::parse(b"not json").isolation, Settings::default().isolation);
     }
 
     #[test]

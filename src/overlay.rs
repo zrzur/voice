@@ -170,6 +170,10 @@ impl Overlay {
         if touched {
             self.paint_soon();
         }
+        // Settings changed while it is on screen: in or out of captures now
+        if self.shown {
+            self.keep_private();
+        }
     }
 
     /// Draw now, and once more a moment later (a size change reaches the
@@ -258,13 +262,17 @@ impl Overlay {
         self.shown = on;
         self.ui.window().with_winit_window(|w| native::show(w, on));
         if on {
-            // out of streams and recordings (or back in), as Settings says
-            let hide = crate::privacy::HIDE.load(std::sync::atomic::Ordering::Relaxed);
-            if self.private != Some(hide) {
-                self.ui.window().with_winit_window(crate::privacy::apply);
-                self.private = Some(hide);
-            }
+            self.keep_private();
             self.paint();
+        }
+    }
+
+    /// Out of streams, recordings and screenshots (or back in), as Settings says
+    fn keep_private(&mut self) {
+        let hide = crate::privacy::HIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if self.created && self.private != Some(hide) {
+            self.ui.window().with_winit_window(crate::privacy::apply);
+            self.private = Some(hide);
         }
     }
 
