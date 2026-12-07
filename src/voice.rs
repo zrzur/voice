@@ -88,22 +88,22 @@ pub struct Devices {
     pub output: String,
 }
 
-/// Opus quality of what we send. Voice: the server's rate (64 kbps, more on
-/// supercharged servers). Music: at least 128 kbps (its other difference, no
-/// voice treatment, is the microphone chain's). No DTX in either: its
-/// own silence detection clips the soft start and the fading end of words
-/// (and our microphone chain already sends silence between words when the
-/// gate is on, which Opus codes in very few bits anyway). RED always: a
-/// lost packet is covered by the next one.
+/// Opus quality of what we send, as the Zrzur app publishes its microphone
+/// (web `rtc/audioQuality.ts`, `audioPublishFor`). Voice: the server's rate
+/// (64 kbps, more on supercharged servers), DTX on (silence between words,
+/// which the input gate sends, costs almost nothing). Music: at least
+/// 128 kbps, DTX off (it cuts quiet passages). RED always: each packet
+/// carries the one before, so a lost packet is rebuilt instead of heard.
 #[derive(Clone, Copy, Debug)]
 pub struct Quality {
     pub bitrate: u64,
+    pub music: bool,
 }
 
 fn publish_options(q: Quality) -> TrackPublishOptions {
     TrackPublishOptions {
         source: TrackSource::Microphone,
-        dtx: false,
+        dtx: !q.music,
         red: true,
         audio_encoding: Some(AudioEncoding { max_bitrate: q.bitrate }),
         ..Default::default()

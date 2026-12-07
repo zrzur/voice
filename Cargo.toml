@@ -1,6 +1,6 @@
 [package]
 name = "zrzur-voice"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Zrzur Voice: a small voice-only Zrzur app for gaming"
@@ -21,7 +21,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 tray-icon = "0.28"
 zrzur-hotkey = { path = "crates/hotkey" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-nnnoiseless = { version = "0.5", default-features = false }
+# noise suppression: RNNoise 0.2 with its little model, as the Zrzur app
+# (vendored, see crates/rnnoise/SOURCES.md)
+zrzur-rnnoise = { path = "crates/rnnoise" }
 # the AI level: DeepFilterNet 3, model built in, runs on the CPU
 deep-filter-rt = "0.2"
 ndarray = { version = "0.17", default-features = false, features = ["std"] }
@@ -49,11 +51,9 @@ strip = true
 # closing the app in the middle of a call
 
 # The sound runs every 10 ms and must never be late: the voice cleaning
-# (DeepFilterNet through tract, RNNoise, the FFTs) and our own audio code are
+# (DeepFilterNet through tract, the FFTs; RNNoise is C, built at -O3) and our own audio code are
 # built for speed, the rest for size.
 [profile.release.package.zrzur-voice]
-opt-level = 3
-[profile.release.package.nnnoiseless]
 opt-level = 3
 [profile.release.package.deep-filter-rt]
 opt-level = 3
@@ -73,7 +73,7 @@ opt-level = 3
 opt-level = 3
 
 [workspace]
-members = [".", "crates/hotkey"]
+members = [".", "crates/hotkey", "crates/rnnoise"]
 
 # Installers: `cargo build --release && cargo packager --release` (macOS .app
 # and .dmg, Windows NSIS .exe, Linux .deb and AppImage)
@@ -83,7 +83,7 @@ identifier = "com.zrzur.voice"
 publisher = "Zrzur"
 authors = ["Zrzur contributors"]
 category = "SocialNetworking"
-copyright = "© 2026 Zrzur contributors. AGPL-3.0-only"
+copyright = "Â© 2026 Zrzur contributors. AGPL-3.0-only"
 description = "Voice rooms only, light enough to run while you play."
 icons = ["assets/icon.png", "assets/icon.icns", "assets/icon.ico"]
 out-dir = "target/installers"

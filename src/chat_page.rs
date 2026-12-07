@@ -1275,9 +1275,15 @@ impl Controller {
             chat::Applied::New => {
                 let author = v["author"].as_str().unwrap_or_default();
                 let blocked = self.model.users.get(author).is_some_and(|u| u.blocked);
-                if !self.chat_page.open && !blocked {
+                // not read yet: the chat not open, or the window not in
+                // front (minimised, in the tray, behind the game)
+                let mine = author == self.model.me;
+                if (!self.chat_page.open || !self.focused) && !blocked && !mine {
                     if let (Some(c), Some(id)) = (&mut self.chat, v["_id"].as_str()) {
                         c.mark_unread(id);
+                    }
+                    if !self.focused && self.settings.notify_messages {
+                        self.ping();
                     }
                 }
                 self.fetch_quoted();

@@ -16,8 +16,10 @@ Main libraries (each keeps its own license; `cargo about` or
   GNU General Public License version 3 (combined with this AGPL-3.0 work
   as both licenses allow, section 13).
 - LiveKit Rust SDK and its WebRTC build, Apache License 2.0.
-- nnnoiseless (a Rust port of RNNoise), BSD 3-Clause License; RNNoise
-  © Jean-Marc Valin, Xiph.Org Foundation.
+- RNNoise (https://gitlab.xiph.org/xiph/rnnoise) and its little model,
+  the noise filter the Zrzur app's calls use, built from source in
+  crates/rnnoise (see its SOURCES.md), BSD 3-Clause License;
+  © Jean-Marc Valin, Xiph.Org Foundation, Mozilla, Amazon and others.
 - deep-filter-rt, the inference of DeepFilterNet 3 with its model
   (https://github.com/Rikorose/DeepFilterNet, © Hendrik Schröter), MIT
   or Apache-2.0; it runs on tract (Sonos), MIT or Apache-2.0.

@@ -12,10 +12,10 @@ pub struct Settings {
     pub input: String,
     pub output: String,
     pub echo_cancellation: bool,
-    /// Noise isolation: 0 off, 1 standard (WebRTC noise suppression),
-    /// 2 strong (that, plus the RNNoise network and a voice gate that keeps
-    /// the microphone silent between words: keys, mouse, fans, the game)
-    /// 3 AI: DeepFilterNet 3 instead of both, with the same voice gate
+    /// Noise isolation, as the Zrzur app's: 0 off, 1 standard (RNNoise,
+    /// the app's model), 2 strong (that, quieter still where RNNoise hears no
+    /// speech), 3 AI (DeepFilterNet 3 in its place). The app's input gate
+    /// keeps the microphone silent between words at every level.
     pub isolation: u8,
     pub auto_gain: bool,
     /// Music mode: 128 kbps, no voice processing, no DTX
@@ -74,8 +74,23 @@ pub struct Settings {
     pub dock_autotuck: bool,
     /// Screen share: 0 the best your account allows, 1 smooth (720p), 2 light (720p30)
     pub share_quality: u8,
+    /// Screen share: the screen picked last (its capturer id; 0 none yet),
+    /// which the share key shares without asking
+    #[serde(default)]
+    pub share_screen: u64,
+    /// What `share_screen` is: 0 a whole screen, 1 one app's window
+    #[serde(default)]
+    pub share_kind: u8,
+    /// The share window asks for the quality each time (off: `share_quality`
+    /// for every share, and the window shares after the screen or app)
+    #[serde(default = "yes")]
+    pub share_ask: bool,
     /// The key that starts and stops sharing your screen
     pub share_key: String,
+    /// A message in your room's chat while Zrzur Voice is in the background:
+    /// the taskbar button flashes and the tray icon gets a dot with the count
+    #[serde(default = "yes")]
+    pub notify_messages: bool,
     /// Zrzur Voice's windows are left out of screen captures: a stream or
     /// a recording (OBS, Discord, the Game Bar) never shows your chats.
     /// Off unless the person turns it on: it also blocks screenshots.
@@ -137,11 +152,19 @@ impl Default for Settings {
             only_server: String::new(),
             dock_autotuck: true,
             share_quality: 0,
+            share_screen: 0,
+            share_kind: 0,
+            share_ask: true,
             share_key: String::new(),
+            notify_messages: true,
             hide_from_capture: false,
             capture_defaults: CAPTURE_DEFAULTS,
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn path() -> Option<PathBuf> {
