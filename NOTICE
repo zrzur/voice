@@ -29,6 +29,6 @@ Main libraries (each keeps its own license; `cargo about` or
 Bundled assets:
 
 - Hugeicons icon shapes (ui/app.slint), MIT License, © Hugeicons.
-- The game controller and app window icons are drawn after Lucide
-  "gamepad-2" and "app-window", ISC License, © Lucide Contributors.
+- The game controller icon is drawn after Lucide "gamepad-2", ISC License,
+  © Lucide Contributors.
 - The Zrzur logo (assets/) is the project's own artwork.
