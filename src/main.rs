@@ -1628,6 +1628,7 @@ impl Controller {
                     "dock" => self.settings.dock = on,
                     "dock-autotuck" => self.settings.dock_autotuck = on,
                     "notify-messages" => self.settings.notify_messages = on,
+                    "share-ask" => self.settings.share_ask = on,
                     "hide-from-capture" => {
                         self.settings.hide_from_capture = on;
                         privacy::HIDE.store(on, Ordering::Relaxed);
@@ -1791,6 +1792,8 @@ impl Controller {
                         .collect()
                 };
                 let (cards, app_cards) = (cards_of(&screens), cards_of(&apps));
+                // (the demo `share-quality`: on the quality step, to look at it)
+                let step = i32::from(self.demo && std::env::var("ZRZUR_DEMO").is_ok_and(|k| k == "share-quality"));
                 let ui = self.ui.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui.upgrade() else { return };
@@ -1811,6 +1814,7 @@ impl Controller {
                     ui.set_share_screens(model(cards));
                     ui.set_share_apps(model(app_cards));
                     ui.set_share_tab(tab);
+                    ui.set_share_step(step);
                     ui.set_share_app_picked(app_picked as i32);
                     let offered: Vec<ShareQuality> = offered
                         .into_iter()
@@ -2179,6 +2183,7 @@ fn apply(ui: &AppWindow, v: View) {
     ui.set_dock_autotuck(v.settings.dock_autotuck);
     ui.set_hide_from_capture(v.settings.hide_from_capture);
     ui.set_notify_messages(v.settings.notify_messages);
+    ui.set_share_ask(v.settings.share_ask);
     ui.set_share_quality(v.settings.share_quality as i32);
     ui.set_share_key_label(Combo::from_code(&v.settings.share_key).map(|c| c.label()).unwrap_or_default().into());
     ui.set_dock_side(v.dock.side as i32);
@@ -2742,7 +2747,7 @@ fn main_after_backend() -> anyhow::Result<()> {
             if kind == "server" || kind == "share" {
                 controller.settings.only_server = "s1".into();
             }
-            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "commands" || kind == "options" || kind == "share" || kind == "share-pick" || kind == "share-apps" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
+            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "commands" || kind == "options" || kind == "share" || kind == "share-pick" || kind == "share-apps" || kind == "share-quality" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
@@ -2780,7 +2785,7 @@ fn main_after_backend() -> anyhow::Result<()> {
                     controller.demo_sharing = true;
                 }
                 // the share window: which screen, how good
-                if kind == "share-pick" || kind == "share-apps" {
+                if kind == "share-pick" || kind == "share-apps" || kind == "share-quality" {
                     let _ = controller.tx.send(Cmd::ShareAsk);
                 }
             }

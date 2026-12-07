@@ -81,6 +81,10 @@ pub struct Settings {
     /// What `share_screen` is: 0 a whole screen, 1 one app's window
     #[serde(default)]
     pub share_kind: u8,
+    /// The share window asks for the quality each time (off: `share_quality`
+    /// for every share, and the window shares after the screen or app)
+    #[serde(default = "yes")]
+    pub share_ask: bool,
     /// The key that starts and stops sharing your screen
     pub share_key: String,
     /// A message in your room's chat while Zrzur Voice is in the background:
@@ -150,6 +154,7 @@ impl Default for Settings {
             share_quality: 0,
             share_screen: 0,
             share_kind: 0,
+            share_ask: true,
             share_key: String::new(),
             notify_messages: true,
             hide_from_capture: false,
