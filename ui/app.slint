@@ -2363,8 +2363,18 @@ component ShareRow inherits Rectangle {
     callback go();
     height: pictured ? 42px : 34px;
     border-radius: 8px;
-    background: picked ? Theme.selected : ta.has-hover ? Theme.pressed : transparent;
-    animate background { duration: 120ms; }
+    background: picked ? @linear-gradient(90deg, #E0195F26 0%, #E0195F08 100%)
+        : ta.has-hover ? Theme.hover : transparent;
+    clip: true;
+    // the picked one: a thin accent edge at its start
+    if root.picked: Rectangle {
+        x: 0;
+        y: 7px;
+        width: 2.5px;
+        height: parent.height - 14px;
+        border-radius: 1.25px;
+        background: Theme.accent;
+    }
     accessible-role: radio-button;
     accessible-checked: picked;
     accessible-label: detail != "" ? text + ", " + detail : text;
@@ -2384,6 +2394,8 @@ component ShareRow inherits Rectangle {
             width: 56px;
             border-radius: 5px;
             background: #000000;
+            border-width: 1px;
+            border-color: root.picked ? #FF7AA866 : Theme.line;
             clip: true;
             Image {
                 width: parent.width;
@@ -2430,14 +2442,86 @@ component ShareRow inherits Rectangle {
             font-size: 11.5px;
             vertical-alignment: center;
         }
+    }
+}
+
+// A quality in the share window's second step: signal bars for how much it
+// sends (3 Best, 2 Smooth, 1 Light), its name and a line on it, and what it
+// really is on this account. The picked one lights up in the accent.
+component ShareQualityRow inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <string> label;
+    // 1..3 bars lit
+    in property <int> level;
+    in property <bool> picked;
+    callback pick();
+    callback go();
+    height: 50px;
+    border-radius: 10px;
+    background: picked ? @linear-gradient(90deg, #E0195F2E 0%, #E0195F0A 70%, #E0195F00 100%)
+        : ta.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: picked ? #E0195F4D : transparent;
+    animate background, border-color { duration: 140ms; }
+    accessible-role: radio-button;
+    accessible-checked: picked;
+    accessible-label: text + ", " + label + ". " + hint;
+    accessible-action-default => { pick(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.pick(); }
+        double-clicked => { root.go(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 12px;
+        // the bars, bottom-aligned, short to tall
         Rectangle {
-            width: 14px;
-            if root.picked: Icon {
-                width: 14px;
-                height: 14px;
-                commands: Icons.check;
-                stroke-width: 2.4px;
-                tint: Theme.accent-text;
+            width: 17px;
+            for b[i] in [7px, 11px, 15px]: Rectangle {
+                x: i * 6px;
+                y: (parent.height + 15px) / 2 - b;
+                width: 4px;
+                height: b;
+                border-radius: 1.5px;
+                background: i < root.level
+                    ? (root.picked ? @linear-gradient(0deg, #E0195F 0%, #FF7AA8 100%) : Theme.sec)
+                    : Theme.line;
+                animate background { duration: 140ms; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: root.picked ? Theme.ink : Theme.sec;
+                font-size: 12.5px;
+                font-weight: 700;
+                overflow: elide;
+            }
+            Text {
+                text: root.hint;
+                color: Theme.muted;
+                font-size: 10.5px;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: lt.preferred-width + 14px;
+            height: 22px;
+            border-radius: 11px;
+            background: root.picked ? #E0195F33 : Theme.tonal;
+            animate background { duration: 140ms; }
+            lt := Text {
+                text: root.label;
+                color: root.picked ? Theme.accent-text : Theme.muted;
+                font-size: 11px;
+                font-weight: 700;
             }
         }
     }
@@ -4688,7 +4772,7 @@ export component AppWindow inherits Window {
                 }
                 // step 2: how good, as this account allows
                 if share-step == 1: VerticalLayout {
-                    spacing: 2px;
+                    spacing: 4px;
                     Text {
                         text: share-tab == 1
                             ? (share-app-picked < share-apps.length ? share-apps[share-app-picked].name : "")
@@ -4698,9 +4782,11 @@ export component AppWindow inherits Window {
                         overflow: elide;
                         height: 18px;
                     }
-                    for q[i] in share-qualities: ShareRow {
+                    for q[i] in share-qualities: ShareQualityRow {
                         text: q.name;
-                        detail: q.label;
+                        hint: q.hint;
+                        label: q.label;
+                        level: q.name == "Best" ? 3 : q.name == "Smooth" ? 2 : 1;
                         picked: i == share-option-picked;
                         pick => { share-option-picked = i; }
                         go => { share-option-picked = i; share-go(share-tab, share-tab == 1 ? share-app-picked : share-screen-picked, i); }

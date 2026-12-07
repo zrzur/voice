@@ -2125,9 +2125,9 @@ fn share_qualities(limit: screen::Limit) -> Vec<(u8, &'static str, String)> {
 /// A line under the quality picked
 fn share_hint(choice: u8) -> &'static str {
     match choice {
-        0 => "The sharpest picture",
-        1 => "Smoother, for fast games",
-        _ => "Easy on the game and the line",
+        0 => "Sharpest picture",
+        1 => "For fast games",
+        _ => "Easy on your PC",
     }
 }
 
