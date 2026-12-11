@@ -309,7 +309,8 @@ impl Api {
         Ok(())
     }
 
-    /// LiveKit URL and token for a voice channel or call.
+    /// LiveKit URL and token for a voice channel or call. An end-to-end
+    /// encrypted call is refused here (see `call_answer`).
     pub async fn join_call(&self, channel: &str, node: &str) -> Result<(String, String)> {
         let v = self
             .send(
@@ -318,9 +319,7 @@ impl Api {
                 Some(json!({ "node": node, "force_disconnect": true })),
             )
             .await?;
-        let url = v["url"].as_str().ok_or_else(|| anyhow!("no voice url"))?.to_string();
-        let token = v["token"].as_str().ok_or_else(|| anyhow!("no voice token"))?.to_string();
-        Ok((url, token))
+        call_answer(&v)
     }
 
     /// A "create a room" channel hands out a room of your own.
@@ -502,5 +501,40 @@ mod tests {
         assert_eq!(path_segment("👍"), "%F0%9F%91%8D");
         assert_eq!(path_segment("01HQQQQQQQQQQQQQQQQQQQQQQQ"), "01HQQQQQQQQQQQQQQQQQQQQQQQ");
         assert_eq!(query_value("https://a.b/c?d=e&f"), "https%3A%2F%2Fa%2Eb%2Fc%3Fd%3De%26f");
+    }
+}
+
+/// The voice URL and token from a join answer. An end-to-end encrypted call
+/// (an encrypted DM or group, proposal 0029) is refused: this app has no
+/// chat keys, so it could not hear anyone and would send its own voice in
+/// clear. It says where the call can be joined instead.
+pub fn call_answer(v: &Value) -> Result<(String, String)> {
+    if v["e2ee"].as_bool() == Some(true) {
+        return Err(anyhow!("This call is end-to-end encrypted. Join it in Zrzur on the web or desktop."));
+    }
+    let url = v["url"].as_str().ok_or_else(|| anyhow!("no voice url"))?.to_string();
+    let token = v["token"].as_str().ok_or_else(|| anyhow!("no voice token"))?.to_string();
+    Ok((url, token))
+}
+
+#[cfg(test)]
+mod call_answer_tests {
+    use super::call_answer;
+    use serde_json::json;
+
+    #[test]
+    fn a_plain_call_gives_its_url_and_token() {
+        let answer = json!({ "url": "wss://voice", "token": "t" });
+        assert_eq!(call_answer(&answer).unwrap(), ("wss://voice".to_string(), "t".to_string()));
+        let answer = json!({ "url": "wss://voice", "token": "t", "e2ee": false });
+        assert!(call_answer(&answer).is_ok());
+    }
+
+    #[test]
+    fn an_encrypted_call_is_refused_with_where_to_join_it() {
+        let answer = json!({ "url": "wss://voice", "token": "t", "e2ee": true });
+        let error = call_answer(&answer).unwrap_err().to_string();
+        assert!(error.contains("end-to-end encrypted"), "{error}");
+        assert!(error.contains("web or desktop"), "{error}");
     }
 }
