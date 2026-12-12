@@ -23,6 +23,7 @@ mod reopen;
 mod screen;
 mod model;
 mod overlay;
+mod overlay_words;
 mod pictures;
 mod session;
 mod settings;
@@ -103,8 +104,14 @@ enum Cmd {
     /// Choose the key for "ptt", "mute", "deafen" or "overlay"
     Bind(String),
     Bound(Combo),
-    /// The overlay key: show or hide the overlay
+    /// The overlay key: open the overlay over the game in a call (or
+    /// close it); outside a call, show or hide it
     ToggleOverlay,
+    /// A widget's option in the overlay (pin, speaking only…): overlay.rs
+    OverlayOption(String, bool),
+    /// A widget dropped in the open overlay: (its name, x, y, the screen's
+    /// width and height), in logical pixels
+    OverlayPlace(String, f32, f32, f32, f32),
     /// The share key: your screen in the call (the one picked last, at the
     /// quality chosen), or out again
     ToggleShare,
@@ -735,7 +742,8 @@ impl Controller {
             ptt_label: label(keys.ptt),
             mute_label: label(keys.mute),
             deafen_label: label(keys.deafen),
-            overlay_label: label(keys.overlay),
+            // none chosen: the overlay's own key (held while a game is in front)
+            overlay_label: keys.overlay.map(|k| k.label()).unwrap_or_else(|| overlay::DEFAULT_KEY_LABEL.into()),
             chat_label: label(keys.chat),
             dock: dock::DockState {
                 on: self.settings.dock,
@@ -1884,13 +1892,34 @@ impl Controller {
                 }
             }
             Cmd::ToggleOverlay => {
+                if self.call_channel.is_some() && self.settings.overlay {
+                    // in a call: open it over the game, or close it
+                    let _ = slint::invoke_from_event_loop(overlay::toggle);
+                    return false;
+                }
                 self.settings.overlay = !self.settings.overlay;
+                self.save_settings();
+            }
+            Cmd::OverlayOption(name, on) => {
+                if !overlay::apply_option(&mut self.settings, &name, on) {
+                    return false;
+                }
+                self.save_settings();
+            }
+            Cmd::OverlayPlace(name, x, y, w, h) => {
+                let Some(widget) = overlay::Widget::parse(&name) else { return false };
+                overlay::apply_place(&mut self.settings, widget, x, y, w, h);
                 self.save_settings();
             }
             Cmd::OverlayPick(what, i) => {
                 let i = i.clamp(0, 3) as u8;
                 match what.as_str() {
-                    "corner" => self.settings.overlay_corner = i,
+                    "corner" => {
+                        // a corner picked: the voice list goes there
+                        self.settings.overlay_corner = i;
+                        self.settings.overlay_voice_at = None;
+                        self.settings.overlay_notes_at = None;
+                    }
                     "size" => self.settings.overlay_size = i.min(2),
                     "dock-side" => self.settings.dock_side = i.min(2),
                     "share-quality" => self.settings.share_quality = i.min(2),
@@ -2149,15 +2178,21 @@ fn apply(ui: &AppWindow, v: View) {
     if let Some(r) = v.use_recovery {
         ui.set_use_recovery(r);
     }
+    overlay::feed(&overlay::Feed {
+        people: &v.people,
+        settings: &v.settings,
+        in_call: v.in_call,
+        muted: v.muted,
+        deafened: v.deafened,
+        sharing: v.sharing_me,
+        call_name: &v.call_name,
+        chat: &v.chat,
+        key_label: &v.overlay_label,
+    });
     ui.set_in_call(v.in_call);
     ui.set_call_name(v.call_name.into());
     ui.set_call_place(v.call_place.into());
     ui.set_call_state(v.call_state.into());
-    overlay::OVERLAY.with(|o| {
-        if let Some(o) = o.borrow_mut().as_mut() {
-            o.update(&v.people, &v.settings, v.in_call);
-        }
-    });
     sync_model(&ui.get_people(), v.people);
     sync_model(&ui.get_rows(), v.rows);
     ui.set_server_head(v.server);
@@ -2324,9 +2359,8 @@ fn main_after_backend() -> anyhow::Result<()> {
     ui.set_chat_quick(ModelRc::new(VecModel::<ChatReact>::default()));
     chat_page::SCALE.store(ui.window().scale_factor().to_bits(), Ordering::Relaxed);
     PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
-    // the overlay over games (hidden until a call and a full-screen game)
-    let over = PICTURES.with(|list| overlay::Overlay::new(ModelRc::from(list.clone())));
-    overlay::OVERLAY.with(|o| *o.borrow_mut() = over);
+    // the overlay over games: made only for a call with it on
+    PICTURES.with(|list| overlay::prepare(ModelRc::from(list.clone()), tx.clone()));
     // the side button (made now, shown only when turned on)
     {
         let (t, out) = (tx.clone(), tx.clone());
@@ -2738,7 +2772,7 @@ fn main_after_backend() -> anyhow::Result<()> {
                 controller.inputs = audio::input_names();
                 controller.outputs = audio::output_names();
             }
-            if kind == "overlay" {
+            if kind == "overlay" || kind == "overlay-open" {
                 // the overlay over any window (not saved)
                 controller.settings.overlay = true;
                 controller.settings.overlay_always = true;
@@ -2747,7 +2781,7 @@ fn main_after_backend() -> anyhow::Result<()> {
             if kind == "server" || kind == "share" {
                 controller.settings.only_server = "s1".into();
             }
-            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "commands" || kind == "options" || kind == "share" || kind == "share-pick" || kind == "share-apps" || kind == "share-quality" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
+            if kind == "call" || kind == "chat" || kind == "ptt" || kind == "overlay" || kind == "overlay-open" || kind == "commands" || kind == "options" || kind == "share" || kind == "share-pick" || kind == "share-apps" || kind == "share-quality" || kind == "bot" || kind == "auto" || kind == "picker" || kind == "maps" || kind == "form" {
                 controller.call_channel = Some("v1".into());
                 controller.call_state = "Connected".into();
                 controller.speakers = ["u2".to_string()].into_iter().collect();
@@ -2779,6 +2813,27 @@ fn main_after_backend() -> anyhow::Result<()> {
                 if kind == "commands" {
                     controller.compose("/".into());
                     controller.handle_chat(ChatCmd::Draft("/".into()));
+                }
+                // the overlay: a message comes in a moment (a toast), and
+                // "overlay-open" opens it as the key would
+                if kind == "overlay" || kind == "overlay-open" {
+                    let channel = controller.chat.as_ref().map(|c| c.channel.clone()).unwrap_or_default();
+                    let (tx, open) = (controller.tx.clone(), kind == "overlay-open");
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        if open {
+                            let _ = slint::invoke_from_event_loop(overlay::toggle);
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let msg = serde_json::json!({
+                            "type": "Message",
+                            "_id": "01OVERLAYDEMO0000000000000",
+                            "channel": channel,
+                            "author": "u2",
+                            "content": "Ready for the next round? I'll take the left side.",
+                        });
+                        let _ = tx.send(Cmd::Chat(ChatCmd::Event(msg)));
+                    });
                 }
                 // your screen in the call
                 if kind == "share" {

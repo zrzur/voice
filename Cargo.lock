@@ -8833,7 +8833,7 @@ dependencies = [
 
 [[package]]
 name = "zrzur-voice"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "block2 0.5.1",
@@ -8860,6 +8860,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "sys-locale",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tray-icon",

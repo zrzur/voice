@@ -51,6 +51,18 @@ pub struct Settings {
     pub overlay_size: u8,
     /// 0.3..=1.0
     pub overlay_opacity: f32,
+    /// Where the overlay's widgets were dragged to, as parts of the screen
+    /// (0..1 from its top-left corner); none: their usual place
+    pub overlay_voice_at: Option<(f32, f32)>,
+    pub overlay_notes_at: Option<(f32, f32)>,
+    pub overlay_chat_at: Option<(f32, f32)>,
+    /// Shown over the game while the overlay is closed (pinned), not only
+    /// while it is open
+    pub overlay_pin_voice: bool,
+    pub overlay_pin_notes: bool,
+    pub overlay_pin_chat: bool,
+    /// New messages for a few seconds over the game
+    pub overlay_toasts: bool,
     /// Which sound defaults this file has seen (0: from before 0.1.2)
     #[serde(default)]
     pub sound_defaults: u8,
@@ -142,6 +154,13 @@ impl Default for Settings {
             overlay_corner: 0,
             overlay_size: 1,
             overlay_opacity: 0.85,
+            overlay_voice_at: None,
+            overlay_notes_at: None,
+            overlay_chat_at: None,
+            overlay_pin_voice: true,
+            overlay_pin_notes: true,
+            overlay_pin_chat: false,
+            overlay_toasts: true,
             sound_defaults: SOUND_DEFAULTS,
             window_width: 0.0,
             window_height: 0.0,
@@ -202,6 +221,10 @@ impl Settings {
         self.share_quality = self.share_quality.min(2);
         self.dock_place = if self.dock_place.is_finite() { self.dock_place.clamp(0.0, 1.0) } else { 0.35 };
         self.overlay_opacity = if self.overlay_opacity.is_finite() { self.overlay_opacity.clamp(0.3, 1.0) } else { 0.85 };
+        let place = |at: Option<(f32, f32)>| at.filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+        self.overlay_voice_at = place(self.overlay_voice_at);
+        self.overlay_notes_at = place(self.overlay_notes_at);
+        self.overlay_chat_at = place(self.overlay_chat_at);
         self.mic_volume = level(self.mic_volume);
         self.speaker_volume = level(self.speaker_volume);
         for v in self.volumes.values_mut() {
@@ -348,6 +371,19 @@ mod tests {
         let mut nan = Settings { mic_volume: f32::NAN, overlay_opacity: f32::INFINITY, ..Default::default() };
         nan.sanitize();
         assert_eq!((nan.mic_volume, nan.overlay_opacity), (1.0, 0.85));
+    }
+
+    #[test]
+    fn overlay_places_stay_on_the_screen() {
+        let mut s: Settings =
+            serde_json::from_str(r#"{"overlay_voice_at": [1.5, -2.0], "overlay_chat_at": [0.25, 0.5]}"#).unwrap();
+        s.sanitize();
+        assert_eq!(s.overlay_voice_at, Some((1.0, 0.0)));
+        assert_eq!(s.overlay_chat_at, Some((0.25, 0.5)));
+        assert_eq!(s.overlay_notes_at, None);
+        // the widgets an older file never named: voice and messages over the
+        // game, the chat only while open
+        assert!(s.overlay_pin_voice && s.overlay_pin_notes && !s.overlay_pin_chat && s.overlay_toasts);
     }
 
     #[test]
