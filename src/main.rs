@@ -2178,20 +2178,16 @@ fn apply(ui: &AppWindow, v: View) {
     if let Some(r) = v.use_recovery {
         ui.set_use_recovery(r);
     }
-    overlay::OVERLAY.with(|o| {
-        if let Some(o) = o.borrow_mut().as_mut() {
-            o.update(&overlay::Feed {
-                people: &v.people,
-                settings: &v.settings,
-                in_call: v.in_call,
-                muted: v.muted,
-                deafened: v.deafened,
-                sharing: v.sharing_me,
-                call_name: &v.call_name,
-                chat: &v.chat,
-                key_label: &v.overlay_label,
-            });
-        }
+    overlay::feed(&overlay::Feed {
+        people: &v.people,
+        settings: &v.settings,
+        in_call: v.in_call,
+        muted: v.muted,
+        deafened: v.deafened,
+        sharing: v.sharing_me,
+        call_name: &v.call_name,
+        chat: &v.chat,
+        key_label: &v.overlay_label,
     });
     ui.set_in_call(v.in_call);
     ui.set_call_name(v.call_name.into());
@@ -2363,9 +2359,8 @@ fn main_after_backend() -> anyhow::Result<()> {
     ui.set_chat_quick(ModelRc::new(VecModel::<ChatReact>::default()));
     chat_page::SCALE.store(ui.window().scale_factor().to_bits(), Ordering::Relaxed);
     PICTURES.with(|list| ui.global::<Pictures>().set_list(ModelRc::from(list.clone())));
-    // the overlay over games (hidden until a call and a full-screen game)
-    let over = PICTURES.with(|list| overlay::Overlay::new(ModelRc::from(list.clone()), tx.clone()));
-    overlay::OVERLAY.with(|o| *o.borrow_mut() = over);
+    // the overlay over games: made only for a call with it on
+    PICTURES.with(|list| overlay::prepare(ModelRc::from(list.clone()), tx.clone()));
     // the side button (made now, shown only when turned on)
     {
         let (t, out) = (tx.clone(), tx.clone());

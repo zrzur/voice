@@ -242,6 +242,28 @@ pub fn chat_lines(chat: &ChatView) -> Vec<OverlayLine> {
     out
 }
 
+/// A fast 64-bit fingerprint of a picture (as fast as reading it once):
+/// equal pictures, equal prints; a change gives another print but by a
+/// one-in-2^64 chance
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fingerprint(bytes: &[u8], w: u32, h: u32) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut a = (u64::from(w) << 32 | u64::from(h)) ^ K;
+    let mut b = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(16);
+    for c in &mut chunks {
+        let x = u64::from_le_bytes(c[..8].try_into().unwrap_or_default());
+        let y = u64::from_le_bytes(c[8..].try_into().unwrap_or_default());
+        a = (a ^ x).wrapping_mul(K).rotate_left(29);
+        b = (b ^ y).wrapping_mul(K).rotate_left(31);
+    }
+    for (i, v) in chunks.remainder().iter().enumerate() {
+        a ^= u64::from(*v) << ((i % 8) * 8);
+    }
+    let h = a ^ b.rotate_left(17);
+    (h ^ (h >> 33)).wrapping_mul(K) | 1
+}
+
 /// At most n characters, with … when cut
 fn cut(s: &str, n: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -305,9 +327,9 @@ pub struct Overlay {
     #[cfg(windows)]
     key: Option<native::HotKey>,
     key_label: String,
-    /// What Windows shows now (drawn again only when it changes)
-    #[cfg(windows)]
-    painted: Vec<u8>,
+    /// A fingerprint of the picture last handed to Windows (0: none), to
+    /// skip one that did not change without keeping a copy of it
+    painted: u64,
     /// Left out of screen captures as `privacy::HIDE` says (when last set)
     private: Option<bool>,
 }
@@ -364,8 +386,7 @@ impl Overlay {
             #[cfg(windows)]
             key: None,
             key_label: DEFAULT_KEY_LABEL.into(),
-            #[cfg(windows)]
-            painted: Vec::new(),
+            painted: 0,
             private: None,
         })
     }
@@ -719,7 +740,8 @@ impl Overlay {
                 return;
             }
             let bytes = shot.as_bytes();
-            if bytes == self.painted.as_slice() {
+            let print = fingerprint(bytes, shot.width(), shot.height());
+            if print == self.painted {
                 return;
             }
             // open: the cards are see-through by themselves, the dimmed
@@ -731,7 +753,7 @@ impl Overlay {
                 .with_winit_window(|w| native::paint(w, bytes, shot.width(), shot.height(), opacity))
                 .unwrap_or(false);
             if done {
-                self.painted = bytes.to_vec();
+                self.painted = print;
             }
         }
     }
@@ -805,8 +827,7 @@ impl Overlay {
         let opacity = self.opacity;
         self.ui.window().with_winit_window(|w| native::setup(w, opacity));
         // the new opacity (and, the first time, the first picture)
-        #[cfg(windows)]
-        self.painted.clear();
+        self.painted = 0;
         self.paint();
     }
 
@@ -895,9 +916,13 @@ impl Overlay {
             // hidden at once if nothing is pinned; shown again by refresh
             self.set_shown(false);
             self.refresh();
+            // the full-screen pictures are gone: give their memory back
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                crate::memory::trim();
+            });
         }
-        #[cfg(windows)]
-        self.painted.clear();
+        self.painted = 0;
         self.paint_soon();
     }
 
@@ -966,6 +991,46 @@ pub fn toggle() {
 
 thread_local! {
     pub static OVERLAY: std::cell::RefCell<Option<Overlay>> = const { std::cell::RefCell::new(None) };
+    /// What making the overlay needs, kept from the start: it is made only
+    /// for a call with the overlay on, and let go when the call ends
+    static MAKER: std::cell::RefCell<Option<(ModelRc<slint::Image>, crate::Tx)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ready to make the overlay when a call needs it (nothing made yet)
+pub fn prepare(pictures: ModelRc<slint::Image>, tx: crate::Tx) {
+    MAKER.with(|m| *m.borrow_mut() = Some((pictures, tx)));
+}
+
+/// The app's state to the overlay: made when a call with the overlay on
+/// starts, given the state, and let go (its window and pictures freed)
+/// when there is no such call any more
+pub fn feed(f: &Feed) {
+    let want = f.settings.overlay && f.in_call;
+    let gone = OVERLAY.with(|o| {
+        let Ok(mut o) = o.try_borrow_mut() else { return false };
+        if want && o.is_none() {
+            *o = MAKER.with(|m| m.borrow().as_ref().and_then(|(pictures, tx)| Overlay::new(pictures.clone(), tx.clone())));
+            log::debug!("overlay: made");
+        }
+        let Some(over) = o.as_mut() else { return false };
+        // hidden first (the key let go), then dropped
+        over.update(f);
+        if want {
+            return false;
+        }
+        if over.open {
+            over.set_open(false);
+        }
+        *o = None;
+        log::debug!("overlay: let go");
+        true
+    });
+    if gone {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            crate::memory::trim();
+        });
+    }
 }
 
 thread_local! {
@@ -1702,6 +1767,18 @@ mod tests {
         // the first shown starts a group; a new author starts one
         assert!(lines[0].head && lines[1].head);
         assert_eq!(cut("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn fingerprints_tell_pictures_apart() {
+        let a = vec![7u8; 4 * 64 * 64];
+        let mut b = a.clone();
+        assert_eq!(fingerprint(&a, 64, 64), fingerprint(&b, 64, 64));
+        b[4 * 64 * 32 + 9] ^= 1;
+        assert_ne!(fingerprint(&a, 64, 64), fingerprint(&b, 64, 64));
+        // the same bytes at another size
+        assert_ne!(fingerprint(&a, 64, 64), fingerprint(&a, 32, 128));
+        assert_ne!(fingerprint(&a, 64, 64), 0);
     }
 
     #[test]
