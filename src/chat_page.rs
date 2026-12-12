@@ -24,6 +24,8 @@ use std::time::Duration;
 const MEDIA_MAX: f32 = 420.0;
 /// A link preview's small picture, beside its words
 const THUMB: f32 = 64.0;
+/// The last messages the overlay over games shows
+const OVERLAY_LINES: usize = 40;
 /// Messages by the same person closer than this are one group
 const GROUP_MS: i64 = 7 * 60_000;
 /// Reactions offered on a message (the Zrzur app's quick ones)
@@ -345,6 +347,9 @@ pub struct ChatView {
     pub hints: commands::Hints,
     pub picker: Option<PickerView>,
     pub modal: Option<ModalView>,
+    /// The last messages as plain words, for the overlay over games (only
+    /// while it can show: in a call with the overlay on)
+    pub recent: Vec<LineData>,
 }
 
 const INK: Color = Color::from_rgb_u8(0xF0, 0xF1, 0xF8);
@@ -641,6 +646,38 @@ impl Controller {
             replying,
             ..Default::default()
         };
+        if self.settings.overlay && self.call_channel.is_some() {
+            let from = c.messages.len().saturating_sub(OVERLAY_LINES);
+            view.recent = c.messages[from..]
+                .iter()
+                .filter(|msg| msg.system.is_none() && !blocked(&msg.author))
+                .map(|msg| {
+                    let (author, pic, name_color) = self.author(msg, &c.members, server);
+                    let plain = format::plain(&msg.content, &names);
+                    let at = chat::time_of(&msg.id).map(|t| t as i64).unwrap_or_else(format::now_ms);
+                    LineData {
+                        kind: 0,
+                        id: msg.id.clone(),
+                        initial: crate::initial(&author).to_string(),
+                        author,
+                        tint: crate::tint(&msg.author),
+                        name_color,
+                        pic,
+                        clock: format::clock(at),
+                        rtl: chat::is_rtl(&plain),
+                        // a file or picture alone: its name
+                        plain: if plain.trim().is_empty() {
+                            msg.files.first().map(|f| format!("📎 {}", f.name)).unwrap_or_default()
+                        } else {
+                            plain
+                        },
+                        mine: msg.author == m.me,
+                        sending: msg.sending != Sending::Sent,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+        }
         if !state.open {
             return view;
         }

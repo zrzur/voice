@@ -8860,6 +8860,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "sys-locale",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tray-icon",

@@ -4245,7 +4245,7 @@ export component AppWindow inherits Window {
                     Divider {}
                     KeyRow { label: "Mute / unmute"; key: mute-label; choosing: binding && binding-for == "mute"; pick => { bind-key("mute"); } }
                     KeyRow { label: "Deafen / undeafen"; key: deafen-label; choosing: binding && binding-for == "deafen"; pick => { bind-key("deafen"); } }
-                    KeyRow { label: "Show / hide overlay"; key: overlay-label; choosing: binding && binding-for == "overlay"; pick => { bind-key("overlay"); } }
+                    KeyRow { label: "Open the overlay in a game"; key: overlay-label; choosing: binding && binding-for == "overlay"; pick => { bind-key("overlay"); } }
                     KeyRow { label: "Open Zrzur Voice"; key: chat-label; choosing: binding && binding-for == "chat"; pick => { bind-key("chat"); } }
                     KeyRow { label: "Share screen"; key: share-key-label; choosing: binding && binding-for == "share"; pick => { bind-key("share"); } }
                     Text {
@@ -4274,7 +4274,7 @@ export component AppWindow inherits Window {
                 Card {
                     Toggle {
                         text: "Show over games";
-                        hint: "Who's in the call, in a corner of your game.";
+                        hint: "Who's in the call and new messages over your game. Its key opens it: the call's controls, everyone's volume and the chat.";
                         checked <=> overlay-on;
                         toggled(v) => { option("overlay", v); }
                     }
@@ -5067,62 +5067,1073 @@ component OverlayLabel inherits Rectangle {
     }
 }
 
-// Over games: who is in the call, small, in a corner of the screen. Clicks
-// go through to the game and it never takes the keyboard (overlay.rs).
-// Windows: drawn with real see-through pixels (clear: the window shows only
-// what is painted, with soft edges). macOS: a filter makes the black
-// background clear. Elsewhere: a small dark panel.
+// A message over the game for a few seconds (overlay.rs makes them)
+export struct OverlayToast {
+    id: string,
+    author: string,
+    text: string,
+    initial: string,
+    color: color,
+    pic: int,
+    rtl: bool,
+}
+
+// A line of the overlay's chat: the room's last messages, as plain words
+export struct OverlayLine {
+    id: string,
+    // the first of a group: picture, name and time
+    head: bool,
+    author: string,
+    text: string,
+    initial: string,
+    color: color,
+    name-color: color,
+    pic: int,
+    clock: string,
+    rtl: bool,
+    mine: bool,
+    sending: bool,
+}
+
+// The overlay's words in the person's language (overlay_words.rs)
+export struct OverlayWords {
+    voice: string,
+    notes: string,
+    chat: string,
+    connected: string,
+    mute: string,
+    unmute: string,
+    deafen: string,
+    undeafen: string,
+    share: string,
+    stop-share: string,
+    leave: string,
+    back: string,
+    settings: string,
+    pin: string,
+    unpin: string,
+    speaking-only: string,
+    bigger: string,
+    toasts: string,
+    reset: string,
+    no-notes: string,
+    no-chat: string,
+    cant-send: string,
+    message: string,
+    volume: string,
+    silence: string,
+    unsilence: string,
+    more: string,
+    you: string,
+    hint: string,
+}
+
+// The overlay's look: dark and see-through over the game, flat, no glass
+global OverlayLook {
+    out property <color> card: #0E0F18E6;
+    out property <color> card-quiet: #0E0F18B8;
+    out property <color> chip: #0E0F18D9;
+    out property <color> edge: #FFFFFF1F;
+    out property <color> edge-strong: #FFFFFF3D;
+    out property <color> raised: #1C1E2EF0;
+    out property <color> raised-hover: #2A2D44F5;
+    out property <color> shade: #05060B8F;
+    out property <color> danger: #E5484D;
+    out property <color> danger-hover: #CC3A40;
+    out property <color> on-soft: #E5484D2E;
+    out property <color> speak: #2DC56A;
+    // a pushpin (Hugeicons): kept over the game
+    out property <string> pin: "M3 21l5-5 M13.256 20.123c-3.768-.86-6.517-3.608-7.376-7.376-.138-.604-.207-.906-.006-1.408.2-.502.446-.655.937-.962 1.109-.693 2.31-.913 3.556-.803 1.748.155 2.622.232 3.058.005.436-.228.732-.758 1.324-1.82l.75-1.344c.494-.885.741-1.328 1.322-1.536s.93-.082 1.63.171a5.5 5.5 0 0 1 3.313 3.313c.253.7.38 1.05.171 1.63-.208.58-.65.828-1.536 1.322l-1.37.765c-1.07.597-1.605.896-1.83 1.335-.226.439-.143 1.294.022 3.005.122 1.256-.085 2.468-.795 3.585-.311.49-.466.734-.966.934-.5.199-.801.13-1.403-.008";
+}
+
+// A round picture, or the first letter on the person's colour
+component OverlayPic inherits Rectangle {
+    in property <string> initial;
+    in property <color> tint;
+    in property <int> pic: -1;
+    in property <length> side: 28px;
+    property <image> picture: pic >= 0 ? Pictures.list[pic] : @image-url("");
+    width: side;
+    height: side;
+    border-radius: side / 2;
+    clip: true;
+    background: picture.width > 0 ? transparent : tint;
+    if picture.width == 0: Text {
+        text: initial;
+        color: white;
+        font-size: side * 0.42;
+        font-weight: 700;
+    }
+    if picture.width > 0: Image {
+        width: side;
+        height: side;
+        source: picture;
+        image-rendering: smooth;
+    }
+}
+
+// A small round button on a widget's label strip (settings, pin)
+component OverlayChipButton inherits Rectangle {
+    in property <string> icon;
+    in property <bool> on;
+    in property <string> tip;
+    callback clicked;
+    width: 22px;
+    height: 22px;
+    border-radius: 11px;
+    background: on ? Theme.accent : ta.has-hover ? OverlayLook.raised-hover : OverlayLook.chip;
+    border-width: 1px;
+    border-color: on ? Theme.accent : OverlayLook.edge;
+    accessible-role: button;
+    accessible-label: tip;
+    accessible-checked: on;
+    accessible-action-default => { clicked(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Icon {
+        width: 13px;
+        height: 13px;
+        commands: icon;
+        stroke-width: 2px;
+        tint: on || ta.has-hover ? white : Theme.sec;
+    }
+}
+
+// A dashed outline round a widget while the overlay is open: it can be
+// moved. Short flat dashes, as an editing frame, never a solid box.
+component OverlayDashes inherits Rectangle {
+    in property <color> tint: #FFFFFF47;
+    property <length> dash: 7px;
+    property <length> gap: 5px;
+    property <int> across: max(1, floor(self.width / (dash + gap)));
+    property <int> down: max(1, floor(self.height / (dash + gap)));
+    for i in across: Rectangle { x: i * (dash + gap); y: 0; width: dash; height: 1.5px; background: tint; }
+    for i in across: Rectangle { x: i * (dash + gap); y: parent.height - 1.5px; width: dash; height: 1.5px; background: tint; }
+    for i in down: Rectangle { x: 0; y: i * (dash + gap); width: 1.5px; height: dash; background: tint; }
+    for i in down: Rectangle { x: parent.width - 1.5px; y: i * (dash + gap); width: 1.5px; height: dash; background: tint; }
+}
+
+// A widget's label strip while the overlay is open: its name (drag it to
+// move the widget), its settings and its pin. Above the widget, as games'
+// overlays do.
+component OverlayHead inherits Rectangle {
+    in property <string> label;
+    in property <bool> pinned;
+    in property <bool> rtl;
+    in property <bool> menu-open;
+    in property <OverlayWords> words;
+    callback drag(length, length);
+    callback dropped();
+    callback settings();
+    callback pin();
+    height: 26px;
+    row := HorizontalLayout {
+        alignment: rtl ? end : start;
+        spacing: 4px;
+        if rtl: OverlayChipButton { icon: OverlayLook.pin; on: pinned; tip: pinned ? words.unpin : words.pin; clicked => { root.pin(); } }
+        if rtl: OverlayChipButton { icon: Icons.gear; on: menu-open; tip: words.settings; clicked => { root.settings(); } }
+        Rectangle {
+            width: name.preferred-width + 20px;
+            height: 22px;
+            border-radius: 11px;
+            background: grab.pressed ? OverlayLook.raised-hover : OverlayLook.chip;
+            border-width: 1px;
+            border-color: grab.has-hover ? OverlayLook.edge-strong : OverlayLook.edge;
+            name := Text {
+                text: label;
+                color: white;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            grab := TouchArea {
+                mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                moved => {
+                    if self.pressed {
+                        root.drag(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    }
+                }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                        root.dropped();
+                    }
+                }
+            }
+        }
+        if !rtl: OverlayChipButton { icon: Icons.gear; on: menu-open; tip: words.settings; clicked => { root.settings(); } }
+        if !rtl: OverlayChipButton { icon: OverlayLook.pin; on: pinned; tip: pinned ? words.unpin : words.pin; clicked => { root.pin(); } }
+    }
+}
+
+// A switch in a widget's settings
+component OverlaySwitch inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> rtl;
+    callback toggled(bool);
+    height: 34px;
+    border-radius: 8px;
+    background: ta.has-hover ? #FFFFFF0D : transparent;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checked: checked;
+    accessible-action-default => { toggled(!checked); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        if rtl: knob-r := Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 30px;
+            height: 18px;
+            border-radius: 9px;
+            background: checked ? Theme.accent : #FFFFFF26;
+            Rectangle {
+                x: checked ? 2px : parent.width - self.width - 2px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: white;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-alignment: rtl ? right : left;
+            overflow: elide;
+        }
+        if !rtl: knob := Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 30px;
+            height: 18px;
+            border-radius: 9px;
+            background: checked ? Theme.accent : #FFFFFF26;
+            Rectangle {
+                x: checked ? parent.width - self.width - 2px : 2px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: white;
+            }
+        }
+    }
+}
+
+// A plain action in a widget's settings ("Back to its place")
+component OverlayMenuAction inherits Rectangle {
+    in property <string> text;
+    in property <bool> rtl;
+    callback clicked;
+    height: 34px;
+    border-radius: 8px;
+    background: ta.has-hover ? #FFFFFF0D : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.text;
+        color: Theme.sec;
+        font-size: 12px;
+        vertical-alignment: center;
+        horizontal-alignment: rtl ? right : left;
+    }
+}
+
+// A button on the call's bar
+component OverlayBarButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tip;
+    // on: muted, deafened (red, as the app shows them); live: sharing
+    in property <bool> on;
+    in property <bool> live;
+    in property <bool> danger;
+    callback clicked;
+    width: danger ? 52px : 40px;
+    height: 36px;
+    border-radius: 9px;
+    background: danger ? (ta.has-hover ? OverlayLook.danger-hover : OverlayLook.danger)
+        : on ? (ta.has-hover ? #E5484D45 : OverlayLook.on-soft)
+        : live ? (ta.has-hover ? #2DC56A45 : #2DC56A2E)
+        : ta.has-hover ? OverlayLook.raised-hover : OverlayLook.raised;
+    accessible-role: button;
+    accessible-label: tip;
+    accessible-action-default => { clicked(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Icon {
+        width: 19px;
+        height: 19px;
+        commands: icon;
+        stroke-width: 1.8px;
+        tint: danger ? white : on ? #FF7A85 : live ? OverlayLook.speak : white;
+    }
+}
+
+// A person while the overlay is closed: picture, name with a dark edge, the
+// signs after it; no box (owner, 2026-12-06)
+component OverlayPerson inherits HorizontalLayout {
+    in property <Person> p;
+    in property <float> scale: 1;
+    in property <bool> right;
+    alignment: right ? end : start;
+    spacing: 6px * scale;
+    if !right: OverlayFace { p: p; scale: scale; }
+    VerticalLayout {
+        alignment: center;
+        OverlayLabel { p: p; scale: scale; }
+    }
+    if right: OverlayFace { p: p; scale: scale; }
+}
+
+// A person while the overlay is open: on a card, with your own volume for
+// them and "mute for me"
+component OverlayPersonRow inherits Rectangle {
+    in property <Person> p;
+    in property <bool> rtl;
+    in property <OverlayWords> words;
+    callback volume(string, float);
+    callback silence(string, bool);
+    height: p.me ? 38px : 64px;
+    VerticalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 2px;
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            alignment: rtl ? end : start;
+            if !rtl: OverlayFace { p: p; scale: 0.9; }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: rtl ? end : start;
+                    if rtl && p.deafened: Icon { y: 3px; commands: Icons.head-off; tint: #FF7A85; width: 13px; height: 13px; stroke-width: 1.8px; }
+                    if rtl && p.muted && !p.deafened: Icon { y: 3px; commands: Icons.mic-off; tint: #FF7A85; width: 13px; height: 13px; stroke-width: 1.8px; }
+                    if rtl && p.live: LiveBadge { scale: 0.85; }
+                    Text {
+                        text: p.me ? p.name + " (" + words.you + ")" : p.name;
+                        color: p.silenced ? #9A9CA8 : white;
+                        font-size: 13px;
+                        font-weight: p.speaking ? 700 : 600;
+                        overflow: elide;
+                        max-width: 170px;
+                        horizontal-alignment: rtl ? right : left;
+                    }
+                    if !rtl && p.live: LiveBadge { scale: 0.85; }
+                    if !rtl && p.muted && !p.deafened: Icon { y: 3px; commands: Icons.mic-off; tint: #FF7A85; width: 13px; height: 13px; stroke-width: 1.8px; }
+                    if !rtl && p.deafened: Icon { y: 3px; commands: Icons.head-off; tint: #FF7A85; width: 13px; height: 13px; stroke-width: 1.8px; }
+                }
+            }
+            if rtl: OverlayFace { p: p; scale: 0.9; }
+        }
+        if !p.me: HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            padding-left: rtl ? 0px : 38px;
+            padding-right: rtl ? 38px : 0px;
+            if rtl: IconButton {
+                size: 24px;
+                glyph: 16px;
+                icon: p.silenced ? Icons.speaker-off : Icons.speaker;
+                on: p.silenced;
+                tip: p.silenced ? words.unsilence : words.silence;
+                clicked => { root.silence(p.id, !p.silenced); }
+            }
+            VolumeSlider {
+                value: p.volume;
+                accessible-label: words.volume + " " + p.name;
+                changed(v) => { root.volume(p.id, v); }
+            }
+            if !rtl: IconButton {
+                size: 24px;
+                glyph: 16px;
+                icon: p.silenced ? Icons.speaker-off : Icons.speaker;
+                on: p.silenced;
+                tip: p.silenced ? words.unsilence : words.silence;
+                clicked => { root.silence(p.id, !p.silenced); }
+            }
+        }
+    }
+}
+
+// Over games (overlay.rs). Closed: the pinned widgets (who is in the call,
+// new messages) and nothing else; every click goes through to the game and
+// the window never takes the keyboard. Open (its key, Shift+` unless
+// another is chosen): the screen dims, the call's bar comes in at the top,
+// the widgets get their label strip (drag, settings, pin) and the chat can
+// be written in. Esc, the key again or a click on the dimmed screen gives
+// the game back.
+//
+// Windows: drawn with real see-through pixels (clear: the window shows
+// only what overlay.rs hands it). All places are in the window's own
+// logical pixels; overlay.rs moves and sizes the window.
 export component OverlayWindow inherits Window {
     in property <[Person]> people;
-    // more people than shown
-    in property <int> more;
-    // 0 top left, 1 top right, 2 bottom left, 3 bottom right
-    in property <int> corner;
+    in property <string> more-text;
     in property <float> scale: 1;
     in property <bool> clear;
     in property <bool> keyed;
     // the colour the system leaves out: black on macOS
     in property <color> key: #000000;
-    property <bool> right: corner == 1 || corner == 3;
+    in property <bool> open;
+    in property <bool> rtl;
+    in property <OverlayWords> words;
+    in property <string> key-label;
+    in property <length> win-w: 280px;
+    in property <length> win-h: 348px;
+    // the widgets' places in this window; dragged here while open
+    in-out property <length> voice-x;
+    in-out property <length> voice-y;
+    in-out property <length> notes-x;
+    in-out property <length> notes-y;
+    in-out property <length> chat-x;
+    in-out property <length> chat-y;
+    // a widget is drawn (pinned, or the overlay open)
+    in property <bool> show-voice: true;
+    in property <bool> show-notes;
+    in property <bool> show-chat;
+    in property <bool> pin-voice;
+    in property <bool> pin-notes;
+    in property <bool> pin-chat;
+    // the voice list grows upward (the widget is low on the screen)
+    in property <bool> voice-up;
+    // the names on the right of the pictures (the widget is on the right)
+    in property <bool> voice-right;
+    in property <bool> speaking-only;
+    in property <bool> bigger;
+    in property <bool> toasts-on: true;
+    in property <[OverlayToast]> toasts;
+    in property <[OverlayLine]> lines;
+    in property <string> chat-title;
+    in property <bool> has-chat;
+    in property <bool> can-send;
+    in property <bool> in-call;
+    in property <bool> muted;
+    in property <bool> deafened;
+    in property <bool> sharing;
+    in property <string> call-name;
+    // the widget whose settings are open: "voice", "notes", "chat" or ""
+    in-out property <string> menu;
+    // the time, as games' overlays show it while open
+    in property <string> clock;
+    // "mute", "deafen", "share", "leave", "close"
+    callback act(string);
+    callback volume(string, float);
+    callback silence(string, bool);
+    callback send(string);
+    // a widget was dropped here ("voice", "notes", "chat")
+    callback placed(string, length, length);
+    // "pin-voice", "speaking-only", "bigger", "toasts", "reset-voice" …
+    callback option(string, bool);
+
+    // the widgets' sizes: overlay.rs sizes the closed window to the same
+    out property <length> head: 30px;
+    out property <length> voice-w: 280px * scale;
+    out property <length> notes-w: 300px;
+    out property <length> chat-w: 340px;
+    out property <length> chat-h: 380px;
+
     title: "Zrzur Voice overlay";
     no-frame: true;
     always-on-top: true;
     background: clear ? transparent : keyed ? key : #111218;
-    // one size, whoever is in the call: the see-through part costs nothing,
-    // and the window never has to change size while people come and go
-    width: 250px * scale;
-    height: clear ? (8 * 36px + 30px) * scale : list.preferred-height;
+    // sized by overlay.rs alone (win-w, win-h are what it asked for): a
+    // binding here would hold the window at its first size
+    preferred-width: win-w;
+    preferred-height: win-h;
     default-font-size: 12px;
 
-    list := VerticalLayout {
-        // bottom corners grow upward
-        alignment: corner >= 2 ? end : start;
-        padding: clear || keyed ? 2px * scale : 6px * scale;
-        spacing: 4px * scale;
-        for p in people: HorizontalLayout {
-            alignment: right ? end : start;
-            spacing: 6px * scale;
-            if !right: OverlayFace { p: p; scale: scale; }
-            VerticalLayout {
-                alignment: center;
-                OverlayLabel { p: p; scale: scale; }
-            }
-            if right: OverlayFace { p: p; scale: scale; }
+    public function focus-input() {
+        if can-send && open {
+            compose.focus();
+        } else {
+            keys.focus();
         }
-        if more > 0: HorizontalLayout {
-            alignment: right ? end : start;
-            padding-left: right ? 0px : 4px * scale;
-            padding-right: right ? 4px * scale : 0px;
+    }
+
+    // to the newest line: always (just opened), or only if it was there
+    public function scroll-chat-end(always: bool) {
+        if always || chat-list.at-end {
+            chat-list.content-y = min(0px, chat-list.height - chat-list.content-height);
+        }
+    }
+
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape && open {
+                if menu != "" {
+                    menu = "";
+                } else {
+                    root.act("close");
+                }
+                return accept;
+            }
+            reject
+        }
+
+        // the dimmed screen: a click on it gives the game back
+        if open: Rectangle {
+            background: OverlayLook.shade;
+            TouchArea {
+                clicked => {
+                    if menu != "" {
+                        menu = "";
+                    } else {
+                        root.act("close");
+                    }
+                }
+            }
+        }
+
+        // ---- notifications: new messages for a few seconds ----
+        if show-notes: Rectangle {
+            x: notes-x;
+            y: notes-y;
+            width: notes-w;
+            height: head + max(3 * 66px, 60px);
+            if open: OverlayHead {
+                y: 0;
+                width: parent.width;
+                label: words.notes;
+                rtl: rtl;
+                words: words;
+                pinned: pin-notes;
+                menu-open: menu == "notes";
+                drag(dx, dy) => {
+                    notes-x = max(0px, min(root.width - notes-w, notes-x + dx));
+                    notes-y = max(0px, min(root.height - head - 40px, notes-y + dy));
+                }
+                dropped => { root.placed("notes", notes-x, notes-y); }
+                settings => { menu = menu == "notes" ? "" : "notes"; }
+                pin => { root.option("pin-notes", !pin-notes); }
+            }
+            if open: OverlayDashes {
+                x: -6px;
+                y: head - 6px;
+                width: parent.width + 12px;
+                height: max(48px, toasts.length * 66px - 6px) + 12px;
+            }
+            VerticalLayout {
+                y: head;
+                height: parent.height - head;
+                alignment: start;
+                spacing: 6px;
+                if open && toasts.length == 0: Rectangle {
+                    height: 48px;
+                    border-radius: 12px;
+                    background: OverlayLook.card-quiet;
+                    border-width: 1px;
+                    border-color: OverlayLook.edge;
+                    Text {
+                        x: 14px;
+                        width: parent.width - 28px;
+                        text: toasts-on ? words.no-notes : words.toasts;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        horizontal-alignment: rtl ? right : left;
+                        vertical-alignment: center;
+                    }
+                }
+                for t in toasts: Rectangle {
+                    height: 60px;
+                    border-radius: 12px;
+                    background: OverlayLook.card;
+                    border-width: 1px;
+                    border-color: OverlayLook.edge;
+                    clip: true;
+                    // the raspberry edge: Zrzur's mark on a new message
+                    Rectangle {
+                        x: rtl ? parent.width - self.width : 0px;
+                        width: 3px;
+                        background: Theme.accent;
+                    }
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        if !rtl: OverlayPic { y: 2px; initial: t.initial; tint: t.color; pic: t.pic; side: 34px; }
+                        VerticalLayout {
+                            spacing: 2px;
+                            alignment: center;
+                            Text {
+                                text: t.author;
+                                color: white;
+                                font-size: 13px;
+                                font-weight: 700;
+                                overflow: elide;
+                                horizontal-alignment: rtl ? right : left;
+                            }
+                            Text {
+                                text: t.text;
+                                color: Theme.sec;
+                                font-size: 12px;
+                                overflow: elide;
+                                horizontal-alignment: t.rtl || rtl ? right : left;
+                            }
+                        }
+                        if rtl: OverlayPic { y: 2px; initial: t.initial; tint: t.color; pic: t.pic; side: 34px; }
+                    }
+                }
+            }
+            if open && menu == "notes": Rectangle {
+                y: head;
+                height: 10px + 34px * 2;
+                border-radius: 12px;
+                background: #11121BF7;
+                border-width: 1px;
+                border-color: OverlayLook.edge-strong;
+                VerticalLayout {
+                    padding: 5px;
+                    OverlaySwitch { text: words.toasts; rtl: rtl; checked: toasts-on; toggled(on) => { root.option("toasts", on); } }
+                    OverlayMenuAction { text: words.reset; rtl: rtl; clicked => { menu = ""; root.option("reset-notes", true); } }
+                }
+            }
+        }
+
+        // ---- voice: who is in the call ----
+        if show-voice: Rectangle {
+            x: voice-x;
+            y: voice-y;
+            width: voice-w;
+            height: head + (open ? card.height : (8 * 36px + 30px) * scale);
+            if open: OverlayHead {
+                y: 0;
+                width: parent.width;
+                label: words.voice;
+                rtl: rtl;
+                words: words;
+                pinned: pin-voice;
+                menu-open: menu == "voice";
+                drag(dx, dy) => {
+                    voice-x = max(0px, min(root.width - voice-w, voice-x + dx));
+                    voice-y = max(0px, min(root.height - head - 40px, voice-y + dy));
+                }
+                dropped => { root.placed("voice", voice-x, voice-y); }
+                settings => { menu = menu == "voice" ? "" : "voice"; }
+                pin => { root.option("pin-voice", !pin-voice); }
+            }
+            // closed: the names alone over the game
+            if !open: VerticalLayout {
+                y: head;
+                height: parent.height - head;
+                alignment: voice-up ? end : start;
+                padding: 2px * scale;
+                spacing: 4px * scale;
+                for p in people: OverlayPerson { p: p; scale: scale; right: voice-right; }
+                if more-text != "": HorizontalLayout {
+                    alignment: voice-right ? end : start;
+                    Rectangle {
+                        height: 20px * scale;
+                        width: more-label.preferred-width + 16px * scale;
+                        border-radius: self.height / 2;
+                        background: #0A0B12A0;
+                        more-label := Text {
+                            text: more-text;
+                            color: #DADCE8;
+                            font-size: 11px * scale;
+                            font-weight: 600;
+                        }
+                    }
+                }
+            }
+            if open: OverlayDashes {
+                x: -6px;
+                y: head - 6px;
+                width: parent.width + 12px;
+                height: card.height + 12px;
+            }
+            // open: a card with everyone, their volume and "mute for me"
+            card := Rectangle {
+                y: head;
+                visible: open;
+                height: open ? max(list.preferred-height, 48px) : 0px;
+                border-radius: 14px;
+                background: OverlayLook.card;
+                border-width: 1px;
+                border-color: OverlayLook.edge;
+                list := VerticalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    for p in people: OverlayPersonRow {
+                        p: p;
+                        rtl: rtl;
+                        words: words;
+                        volume(id, v) => { root.volume(id, v); }
+                        silence(id, on) => { root.silence(id, on); }
+                    }
+                    if more-text != "": Text {
+                        text: more-text;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+            if open && menu == "voice": Rectangle {
+                y: head;
+                height: 10px + 34px * 3;
+                border-radius: 12px;
+                background: #11121BF7;
+                border-width: 1px;
+                border-color: OverlayLook.edge-strong;
+                VerticalLayout {
+                    padding: 5px;
+                    OverlaySwitch { text: words.speaking-only; rtl: rtl; checked: speaking-only; toggled(on) => { root.option("speaking-only", on); } }
+                    OverlaySwitch { text: words.bigger; rtl: rtl; checked: bigger; toggled(on) => { root.option("bigger", on); } }
+                    OverlayMenuAction { text: words.reset; rtl: rtl; clicked => { menu = ""; root.option("reset-voice", true); } }
+                }
+            }
+        }
+
+        // ---- the room's chat (not an `if`: its list and line to write in
+        // are reached from focus-input and scroll-chat-end) ----
+        Rectangle {
+            visible: show-chat;
+            x: chat-x;
+            y: chat-y;
+            width: chat-w;
+            height: head + chat-h;
+            if open: OverlayHead {
+                y: 0;
+                width: parent.width;
+                label: chat-title != "" ? chat-title : words.chat;
+                rtl: rtl;
+                words: words;
+                pinned: pin-chat;
+                menu-open: menu == "chat";
+                drag(dx, dy) => {
+                    chat-x = max(0px, min(root.width - chat-w, chat-x + dx));
+                    chat-y = max(0px, min(root.height - head - 40px, chat-y + dy));
+                }
+                dropped => { root.placed("chat", chat-x, chat-y); }
+                settings => { menu = menu == "chat" ? "" : "chat"; }
+                pin => { root.option("pin-chat", !pin-chat); }
+            }
+            if open: OverlayDashes {
+                x: -6px;
+                y: head - 6px;
+                width: parent.width + 12px;
+                height: chat-h + 12px;
+            }
             Rectangle {
-                height: 20px * scale;
-                width: more-text.preferred-width + 16px * scale;
-                border-radius: self.height / 2;
-                background: #0A0B12A0;
-                more-text := Text {
-                    text: "+" + more + " more";
-                    color: #DADCE8;
-                    font-size: 11px * scale;
-                    font-weight: 600;
+                y: head;
+                height: chat-h;
+                border-radius: 14px;
+                background: open ? OverlayLook.card : OverlayLook.card-quiet;
+                border-width: 1px;
+                border-color: OverlayLook.edge;
+                clip: true;
+                VerticalLayout {
+                    chat-list := Flickable {
+                        vertical-stretch: 1;
+                        interactive: open;
+                        // at the end, it stays there: a new line, or the box
+                        // made smaller by the writing line, keeps the newest shown
+                        property <bool> at-end: true;
+                        changed content-y => { self.at-end = self.content-y <= self.height - self.content-height + 8px; }
+                        changed content-height => { if self.at-end { self.content-y = min(0px, self.height - self.content-height); } }
+                        changed height => { if self.at-end { self.content-y = min(0px, self.height - self.content-height); } }
+                        content-height: chat-body.preferred-height;
+                        chat-body := VerticalLayout {
+                            padding: 10px;
+                            padding-bottom: 6px;
+                            spacing: 2px;
+                            alignment: end;
+                            min-height: chat-list.height;
+                            if lines.length == 0: Text {
+                                text: words.no-chat;
+                                color: Theme.muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+                            for l in lines: HorizontalLayout {
+                                spacing: 8px;
+                                padding-top: l.head ? 6px : 0px;
+                                if !rtl: Rectangle {
+                                    width: 28px;
+                                    if l.head: OverlayPic { y: 2px; initial: l.initial; tint: l.color; pic: l.pic; side: 28px; }
+                                }
+                                VerticalLayout {
+                                    spacing: 1px;
+                                    if l.head: HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: rtl ? end : start;
+                                        if rtl: Text { text: l.clock; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                                        Text {
+                                            text: l.author;
+                                            color: l.name-color;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        if !rtl: Text { text: l.clock; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                                    }
+                                    Text {
+                                        text: l.text;
+                                        color: l.sending ? Theme.muted : Theme.ink;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: l.rtl || rtl ? right : left;
+                                    }
+                                }
+                                if rtl: Rectangle {
+                                    width: 28px;
+                                    if l.head: OverlayPic { y: 2px; initial: l.initial; tint: l.color; pic: l.pic; side: 28px; }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        visible: open;
+                        height: open ? 50px : 0px;
+                        Rectangle {
+                            x: 8px;
+                            y: 4px;
+                            width: parent.width - 16px;
+                            height: 38px;
+                            border-radius: 10px;
+                            background: #FFFFFF0F;
+                            border-width: 1px;
+                            border-color: compose.has-focus ? Theme.accent : OverlayLook.edge;
+                            if !can-send: Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                text: words.cant-send;
+                                color: Theme.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-alignment: rtl ? right : left;
+                            }
+                            if can-send && compose.text == "": Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                text: words.message;
+                                color: Theme.muted;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                horizontal-alignment: rtl ? right : left;
+                            }
+                            compose := TextInput {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                enabled: can-send;
+                                visible: can-send;
+                                color: Theme.ink;
+                                font-size: 13px;
+                                single-line: true;
+                                vertical-alignment: center;
+                                horizontal-alignment: rtl ? right : left;
+                                selection-background-color: Theme.accent.with-alpha(0.4);
+                                accessible-label: words.message;
+                                accepted => {
+                                    if self.text != "" {
+                                        root.send(self.text);
+                                        self.text = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if open && menu == "chat": Rectangle {
+                y: head;
+                height: 10px + 34px;
+                border-radius: 12px;
+                background: #11121BF7;
+                border-width: 1px;
+                border-color: OverlayLook.edge-strong;
+                VerticalLayout {
+                    padding: 5px;
+                    OverlayMenuAction { text: words.reset; rtl: rtl; clicked => { menu = ""; root.option("reset-chat", true); } }
+                }
+            }
+        }
+
+        // ---- the call's bar, top centre ----
+        if open && in-call: Rectangle {
+            x: (root.width - self.width) / 2;
+            y: 24px;
+            width: bar.preferred-width;
+            height: 70px;
+            Rectangle {
+                height: 50px;
+                y: 0;
+                border-radius: 14px;
+                background: OverlayLook.card;
+                border-width: 1px;
+                border-color: OverlayLook.edge;
+            }
+            bar := VerticalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                spacing: 6px;
+                HorizontalLayout {
+                    padding-top: 7px;
+                    height: 50px;
+                    padding-bottom: 7px;
+                    spacing: 6px;
+                    alignment: center;
+                    // Zrzur's mark first: whose overlay this is
+                    Rectangle {
+                        width: 34px;
+                        Logo {
+                            width: 20px;
+                            height: 20px;
+                        }
+                    }
+                    Rectangle { width: 1px; background: OverlayLook.edge; }
+                    OverlayBarButton {
+                        icon: muted ? Icons.mic-off : Icons.mic;
+                        on: muted;
+                        tip: muted ? words.unmute : words.mute;
+                        clicked => { root.act("mute"); }
+                    }
+                    OverlayBarButton {
+                        icon: deafened ? Icons.head-off : Icons.head;
+                        on: deafened;
+                        tip: deafened ? words.undeafen : words.deafen;
+                        clicked => { root.act("deafen"); }
+                    }
+                    OverlayBarButton {
+                        icon: Icons.screen;
+                        live: sharing;
+                        tip: sharing ? words.stop-share : words.share;
+                        clicked => { root.act("share"); }
+                    }
+                    Rectangle { width: 1px; background: OverlayLook.edge; }
+                    OverlayBarButton {
+                        icon: Icons.hang;
+                        danger: true;
+                        tip: words.leave;
+                        clicked => { root.act("leave"); }
+                    }
+                }
+                // "Voice connected · the room"
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: status.preferred-width + 16px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: #05060BB0;
+                        status := HorizontalLayout {
+                            x: 8px;
+                            spacing: 5px;
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: OverlayLook.speak;
+                            }
+                            Text {
+                                text: words.connected + "  ·  " + call-name;
+                                color: #B9F0CD;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                max-width: 320px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- the time beside the way back, and how to get back ----
+        if open && clock != "": Rectangle {
+            x: root.width - self.width - 84px;
+            y: 30px;
+            width: clock-text.preferred-width + 18px;
+            height: 26px;
+            border-radius: 13px;
+            background: OverlayLook.card;
+            border-width: 1px;
+            border-color: OverlayLook.edge;
+            clock-text := Text {
+                text: clock;
+                color: white;
+                font-size: 13px;
+                font-weight: 700;
+            }
+        }
+        if open: Rectangle {
+            x: (root.width - self.width) / 2;
+            y: root.height - self.height - 28px;
+            width: hint-text.preferred-width + 28px;
+            height: 30px;
+            border-radius: 15px;
+            background: OverlayLook.card;
+            border-width: 1px;
+            border-color: OverlayLook.edge;
+            hint-text := Text {
+                text: words.hint;
+                color: Theme.sec;
+                font-size: 12px;
+                font-weight: 600;
+            }
+        }
+
+        // ---- back to the game: top corner, with the key under it ----
+        if open: Rectangle {
+            // top right in every language, as the way out of a game overlay is
+            x: root.width - self.width - 20px;
+            y: 20px;
+            width: max(44px, key-text.preferred-width + 12px);
+            height: 66px;
+            back := Rectangle {
+                x: (parent.width - self.width) / 2;
+                width: 44px;
+                height: 44px;
+                border-radius: 22px;
+                background: back-ta.has-hover ? OverlayLook.raised-hover : OverlayLook.card;
+                border-width: 1px;
+                border-color: OverlayLook.edge-strong;
+                accessible-role: button;
+                accessible-label: words.back;
+                accessible-action-default => { root.act("close"); }
+                back-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.act("close"); }
+                }
+                Icon {
+                    width: 22px;
+                    height: 22px;
+                    commands: Icons.gamepad;
+                    stroke-width: 1.7px;
+                    tint: white;
+                }
+            }
+            Rectangle {
+                y: 48px;
+                x: (parent.width - self.width) / 2;
+                width: key-text.preferred-width + 10px;
+                height: 16px;
+                border-radius: 4px;
+                background: #05060BB0;
+                key-text := Text {
+                    text: key-label;
+                    color: Theme.sec;
+                    font-size: 10px;
+                    font-weight: 700;
                 }
             }
         }
