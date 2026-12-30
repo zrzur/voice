@@ -1,5 +1,12 @@
 # Zrzur Voice
 
+<p>
+  <a href="https://github.com/zrzur/voice/releases/latest"><img src="https://img.shields.io/github/v/release/zrzur/voice?label=release" alt="Latest release"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/zrzur/voice" alt="License: AGPL-3.0"></a>
+</p>
+
+[Download](https://github.com/zrzur/voice/releases/latest) · [What changed](./CHANGELOG.md) · [Website](https://zrzur.com) · [Official server](https://zrzur.cc/zrzur) · [All projects](https://github.com/zrzur)
+
 **Talk with your friends while you play, in about 15 MB of memory.**
 
 Zrzur Voice is a small voice app for [Zrzur](https://zrzur.com): your voice
