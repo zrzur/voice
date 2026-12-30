@@ -2,6 +2,12 @@
 
 Every version of Zrzur Voice, newest first. The files of each version are on its [release page](https://github.com/zrzur/voice/releases).
 
+## [Unreleased]
+
+### Changed
+
+- The README says what each folder is.
+
 ## [0.3.0] - 2026-12-12
 
 **Game overlay (Windows)**
