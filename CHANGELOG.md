@@ -4,7 +4,11 @@ Every version of Zrzur Voice, newest first. The files of each version are on its
 
 ## [Unreleased]
 
-### Changed
+**Security**
+- A newer JSON library, which can no longer be stopped by crafted data.
+- The installers are built with exact versions of every build tool from other projects, so a changed tag there cannot change our files.
+
+**Changed**
 
 - The README says what each folder is.
 
