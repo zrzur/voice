@@ -192,6 +192,21 @@ Installers for macOS (Apple silicon and Intel), Windows and Linux are on the
 signed yet: on a Mac, right-click the app and choose Open the first time; on
 Windows, choose More info → Run anyway.
 
+## What is where
+
+| Folder or file | What it is |
+| --- | --- |
+| [`src/`](./src) | The app, in Rust |
+| [`ui/`](./ui) | The windows, written in Slint |
+| [`crates/`](./crates) | Keys that work in other apps, and noise suppression |
+| [`assets/`](./assets) | Icons and avatars |
+| [`docs/`](./docs) | The pictures in this README |
+| [`scripts/`](./scripts) | The macOS bundle, and memory measuring |
+| [`.github/`](./.github) | Builds and tests that run on GitHub |
+| [`build.rs`](./build.rs), [`Cargo.toml`](./Cargo.toml), [`Cargo.lock`](./Cargo.lock), [`.cargo/`](./.cargo) | Settings of the Rust build |
+| [`CHANGELOG.md`](./CHANGELOG.md) | What changed in every version |
+| [`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE) | The licence, and where the code comes from |
+
 ## Build
 
 ```sh
